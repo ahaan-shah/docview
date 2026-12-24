@@ -6,7 +6,7 @@ Item {
     property var data_: ({})
     readonly property string kind: data_.kind ?? ""
     readonly property bool menu: kind === "menu"
-    visible: scrim.opacity > 0 || panel.active
+    visible: scrim.opacity > 0 || panel.item !== null
 
     function show(name, data) {
         if (name === "modal")
@@ -33,7 +33,7 @@ Item {
 
     Loader {
         id: panel
-        active: modal.kind !== ""
+        property string shown
         x: modal.menu ? modal.width - width - 10 : Math.round((modal.width - width) / 2)
         y: modal.menu ? 50 : Math.round(Math.max(12, modal.kind === "picker" ? modal.height * 0.12 : (modal.height - height) * 0.42))
         source: {
@@ -48,6 +48,7 @@ Item {
             }
         }
         onLoaded: {
+            shown = modal.kind;
             // Bound, not set: a dialog can open before the window has its size.
             item.maxWidth = Qt.binding(() => modal.width - 24);
             item.maxHeight = Qt.binding(() => modal.height - 24);
@@ -58,7 +59,7 @@ Item {
         NumberAnimation { id: appear; target: panel; property: "opacity"; from: 0; to: 1; duration: 130; easing.type: Easing.OutCubic }
     }
     // Another dialog of the same kind (a picker opened from the palette): fill it again.
-    onData_Changed: if (panel.item && panel.status === Loader.Ready && data_.kind) {
+    onData_Changed: if (panel.item && data_.kind === panel.shown) {
         panel.item.fill(data_);
         panel.item.forceActiveFocus();
     }

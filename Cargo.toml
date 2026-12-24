@@ -2,19 +2,23 @@
 name = "docview"
 version = "0.1.4"
 edition = "2024"
-description = "Minimal, low-memory PDF viewer for Linux"
+description = "Fast, low-memory PDF and HTML viewer for Linux"
 license = "MIT"
 repository = "https://github.com/ahaan-shah/docview"
 
 [dependencies]
-gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+cxx = "1"
+glib = "0.22"
+cairo-rs = { version = "0.22", features = ["png"] }
 poppler = { package = "poppler-rs", version = "0.26" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 dirs = "6"
-async-channel = "2"
 libc = "0.2"
+
+[build-dependencies]
+cxx-build = "1"
 
 [profile.release]
 opt-level = 3

@@ -3,10 +3,36 @@
 //! the view moves, so stale work is dropped instead of queued.
 
 use crate::pdf;
-use gtk::{cairo, glib};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
+
+/// What worker threads send to the main thread.
+pub enum Msg {
+    Tile(Rendered),
+    /// An image for the interface: a sidebar page or a recent file's cover.
+    Thumb(Thumb),
+    /// Matches on one page, for the search with this generation.
+    Found { generation: u64, page: usize, rects: Vec<pdf::Rect> },
+    /// Every highlight in the document: (page, rect, text, color).
+    Marks { generation: u64, marks: Vec<(usize, pdf::Rect, String, (u8, u8, u8))> },
+}
+
+pub struct Thumb {
+    pub req: u64,
+    pub w: i32,
+    pub h: i32,
+    /// BGRA rows; empty when there is nothing to show.
+    pub data: Vec<u8>,
+}
+
+/// Send a result and wake the main thread for it. False when the app is gone.
+pub fn send(tx: &Sender<Msg>, m: Msg) -> bool {
+    let ok = tx.send(m).is_ok();
+    crate::wake();
+    ok
+}
 
 pub const TILE: u32 = 512;
 /// Width in device pixels of the low-resolution page preview drawn while tiles load.
@@ -63,6 +89,8 @@ struct Queue {
     /// Clockwise page rotation in degrees.
     rotation: u32,
     jobs: VecDeque<Job>,
+    /// Sidebar page images (request, page, width in pixels), after all tiles.
+    thumbs: VecDeque<(u64, u32, i32)>,
     in_flight: Option<Job>,
     quit: bool,
 }
@@ -72,7 +100,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(on_result: impl Fn(Rendered) + 'static) -> Renderer {
+    pub fn new(tx: Sender<Msg>) -> Renderer {
         let shared = Arc::new((
             Mutex::new(Queue {
                 path: None,
@@ -82,22 +110,17 @@ impl Renderer {
                 recolor: None,
                 rotation: 0,
                 jobs: VecDeque::new(),
+                thumbs: VecDeque::new(),
                 in_flight: None,
                 quit: false,
             }),
             Condvar::new(),
         ));
-        let (tx, rx) = async_channel::unbounded::<Rendered>();
         let worker_shared = shared.clone();
         std::thread::Builder::new()
             .name("render".into())
             .spawn(move || worker(worker_shared, tx))
             .expect("spawn render thread");
-        glib::spawn_future_local(async move {
-            while let Ok(r) = rx.recv().await {
-                on_result(r);
-            }
-        });
         Renderer { shared }
     }
 
@@ -139,6 +162,15 @@ impl Renderer {
         })
     }
 
+    pub fn thumb(&self, req: u64, page: u32, width: i32) {
+        self.with(|q| q.thumbs.push_back((req, page, width)));
+    }
+
+    /// Forget a page image that scrolled out of the sidebar before it was drawn.
+    pub fn cancel_thumb(&self, req: u64) {
+        self.with(|q| q.thumbs.retain(|t| t.0 != req));
+    }
+
     /// Replace the pending work. Tiles the worker is rendering right now are left out.
     pub fn request(&self, mut jobs: Vec<Job>) {
         self.with(|q| {
@@ -161,36 +193,70 @@ impl Drop for Renderer {
     }
 }
 
-fn worker(shared: Arc<(Mutex<Queue>, Condvar)>, tx: async_channel::Sender<Rendered>) {
+fn worker(shared: Arc<(Mutex<Queue>, Condvar)>, tx: Sender<Msg>) {
+    enum Work {
+        Tiles(Job),
+        Thumb(u64, u32, i32),
+    }
     let (lock, cv) = &*shared;
     let mut doc: Option<poppler::Document> = None;
     let mut loaded_gen = 0u64;
     loop {
-        let (job, generation, recolor, rotation, reload) = {
+        let (work, generation, recolor, rotation, reload) = {
             let mut q = lock.lock().unwrap();
             q.in_flight = None;
-            while !q.quit && q.jobs.is_empty() {
+            while !q.quit && q.jobs.is_empty() && q.thumbs.is_empty() {
                 q = cv.wait(q).unwrap();
             }
             if q.quit {
                 return;
             }
-            let job = q.jobs.pop_front().unwrap();
-            q.in_flight = Some(job.clone());
+            let work = match q.jobs.pop_front() {
+                Some(job) => {
+                    q.in_flight = Some(job.clone());
+                    Work::Tiles(job)
+                }
+                None => {
+                    // Newest first: that is what the sidebar shows now.
+                    let (req, page, w) = q.thumbs.pop_back().unwrap();
+                    Work::Thumb(req, page, w)
+                }
+            };
             let reload = (q.doc_gen != loaded_gen).then(|| (q.path.clone(), q.password.clone(), q.doc_gen));
-            (job, q.generation, q.recolor, q.rotation, reload)
+            (work, q.generation, q.recolor, q.rotation, reload)
         };
         if let Some((path, password, g)) = reload {
             doc = path.and_then(|p| pdf::open_raw(&p, password.as_deref()).ok());
             loaded_gen = g;
         }
-        let Some(d) = &doc else { continue };
-        for out in render_job(d, &job, recolor, rotation) {
-            if tx.send_blocking(Rendered { generation, ..out }).is_err() {
-                return;
+        match work {
+            Work::Tiles(job) => {
+                let Some(d) = &doc else { continue };
+                for out in render_job(d, &job, recolor, rotation) {
+                    if !send(&tx, Msg::Tile(Rendered { generation, ..out })) {
+                        return;
+                    }
+                }
+            }
+            Work::Thumb(req, page, w) => {
+                let t = doc.as_ref().and_then(|d| page_image(d, page, w, recolor, rotation));
+                let (w, h, data) = t.unwrap_or_default();
+                if !send(&tx, Msg::Thumb(Thumb { req, w, h, data })) {
+                    return;
+                }
             }
         }
     }
+}
+
+/// A whole page, `width` pixels wide.
+pub fn page_image(doc: &poppler::Document, page: u32, width: i32, recolor: Option<Recolor>, rot: u32) -> Option<(i32, i32, Vec<u8>)> {
+    let page = doc.page(page as i32)?;
+    let (uw, uh) = page.size();
+    let (pw, ph) = crate::layout::rot_size(rot, uw, uh);
+    let s = width.clamp(16, 1024) as f64 / pw.max(1.0);
+    let (w, h) = (width, ((ph * s).round() as i32).clamp(1, width * 6));
+    Some((w, h, draw(&page, s, 0, 0, w, h, recolor, rot)?))
 }
 
 /// Render the requested tiles of one page. Neighbouring tiles are drawn in one pass (poppler
@@ -275,8 +341,8 @@ fn bounds(batch: &[(u32, u32)], extra: (u32, u32)) -> (u32, u32, u32, u32) {
 /// Render the device-pixel rectangle (x, y, w, h) of a page at `scale` into packed BGRA rows.
 #[allow(clippy::too_many_arguments)]
 fn draw(page: &poppler::Page, scale: f64, x: i32, y: i32, w: i32, h: i32, recolor: Option<Recolor>, rot: u32) -> Option<Vec<u8>> {
-    // ARGB32 painted opaque white: exactly GDK's default memory format, so GTK can draw
-    // the bytes without converting them.
+    // ARGB32 painted opaque white: Qt uploads the bytes to a texture without
+    // converting them.
     let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
     {
         let cr = cairo::Context::new(&surface).ok()?;

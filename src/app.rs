@@ -1,34 +1,27 @@
-//! Window, bars and the command dispatcher. Every user action goes through `App::run(id)`.
+//! What docview does, without any toolkit. Every user action goes through `App::run(id)`;
+//! the Qt side (cpp/shell.cpp, qml/) sends input here and shows the state and events it gets.
 
+use crate::bridge::ffi::{Frame, Pixels, Scroll, UiEvent};
 use crate::commands::{self, COMMANDS};
 use crate::config::{self, Config};
-use crate::icons;
+use crate::covers::Covers;
 use crate::keymap::{self, Keymap};
 use crate::layout::{Fit, Opts};
-use crate::pdf::{Doc, OpenError, Target};
-use crate::web;
-use crate::render::Recolor;
-use crate::state::{self, Position};
-use crate::style::{self, Palette};
+use crate::pdf::{Doc, OpenError, Rect, Target};
+use crate::picker::{Act, Item, Picker};
+use crate::render::{self, Msg, Recolor, Thumb};
+use crate::state::{self, Position, WebPlace};
+use crate::style::{self, Palette, Rgb};
 use crate::theme;
-use crate::ui::{self, Item, Modal, Toast};
-use crate::view::{Change, Colors, DocView, Place};
-use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use crate::view::{Change, Colors, Place, View};
+use crate::web;
+use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-
-/// Top-bar layout; mirrors allwrite's grouped icon buttons.
-const LEFT: &[&str] = &["back", "forward"];
-const RIGHT: &[(&str, &[&str])] = &[
-    ("zoom", &["zoom-out", "#zoom", "zoom-in"]),
-    ("view", &["fit-width", "fit-page", "continuous", "dual", "night"]),
-    ("tools", &["outline", "find", "highlight"]),
-    ("web", &["reload", "open-external"]),
-    ("app", &["open", "palette", "settings"]),
-];
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::SystemTime;
 
 /// What the window shows. The top bar, palette and commands adapt to it.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -40,738 +33,543 @@ enum Kind {
 
 /// Commands that only make sense for a PDF (hidden from the top bar and palette for web pages).
 const PDF_ONLY: &[&str] = &[
-    "goto-page", "outline", "next-page", "prev-page", "first-page", "last-page", "links", "scroll-down", "scroll-up",
-    "scroll-left", "scroll-right", "screen-down", "screen-up", "fit-width", "fit-page", "continuous", "dual", "cover",
-    "rotate-right", "rotate-left", "presentation", "highlight", "unhighlight", "undo", "redo", "highlights",
+    "goto-page", "next-page", "prev-page", "first-page", "last-page", "links", "scroll-down", "scroll-up", "scroll-left",
+    "scroll-right", "screen-down", "screen-up", "fit-width", "fit-page", "continuous", "dual", "cover", "rotate-right",
+    "rotate-left", "presentation", "highlight", "unhighlight", "undo", "redo", "highlights", "highlight-color",
 ];
 /// Commands that only make sense for a web page.
 const HTML_ONLY: &[&str] = &["open-external"];
+/// Commands that work without a document.
+const ALWAYS: &[&str] = &["open", "open-recent", "close", "theme-mode", "fullscreen", "menu", "palette", "settings", "shortcuts", "escape"];
 
 fn applies(id: &str, kind: Kind) -> bool {
     match kind {
         Kind::Html => !PDF_ONLY.contains(&id),
-        _ => !HTML_ONLY.contains(&id),
+        Kind::Pdf => !HTML_ONLY.contains(&id),
+        Kind::Empty => ALWAYS.contains(&id),
     }
 }
 
 const WEB_ZOOMS: &[f64] = &[0.3, 0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
 
-/// Theme slots offered as highlight colors (settings and the highlight button's menu).
-/// Names come from the actual color (`style::color_name`): pywal slots follow the wallpaper.
+/// Theme slots offered as highlight colors. Names come from the actual color
+/// (`style::color_name`): pywal slots follow the wallpaper.
 const HL_COLORS: &[&str] = &["color1", "color2", "color3", "color4", "color5", "color6", "accent"];
 
-pub struct App {
-    pub window: gtk::ApplicationWindow,
-    topbar: gtk::WindowHandle,
-    bar: gtk::Box,
-    bar_clip: gtk::ScrolledWindow,
-    responsive_pending: Cell<bool>,
-    statusbar: gtk::Box,
-    view: DocView,
-    stack: gtk::Stack,
-    filename: gtk::Label,
-    page_entry: gtk::Entry,
-    page_total: gtk::Label,
-    pagebox: gtk::Box,
-    zoom_btn: gtk::Button,
-    buttons: HashMap<&'static str, gtk::Button>,
-    groups: Vec<(&'static str, gtk::Box)>,
-    status_left: gtk::Label,
-    status_right: gtk::Label,
-    findbar: gtk::Revealer,
-    find_entry: gtk::Entry,
-    find_case: gtk::ToggleButton,
-    find_count: gtk::Label,
-    empty: gtk::Box,
-    modal: Rc<Modal>,
-    toast: Rc<Toast>,
-    css: gtk::CssProvider,
-    config: RefCell<Config>,
-    state: RefCell<state::State>,
-    keymap: RefCell<Keymap>,
-    palette: RefCell<Palette>,
-    portal: &'static std::sync::Mutex<theme::PortalState>,
-    monitors: RefCell<Vec<gio::FileMonitor>>,
-    reload_timer: RefCell<Option<glib::SourceId>>,
-    hover: RefCell<Option<String>>,
-    focus_mode: Cell<bool>,
-    find_timer: RefCell<Option<glib::SourceId>>,
-    /// View settings to restore when presentation mode ends.
-    presenting: RefCell<Option<(Opts, Fit, f64)>>,
-    kind: Cell<Kind>,
-    /// The WebKit view, while a web page is shown. Dropped (and its process with it) when a
-    /// PDF is opened again.
-    web: RefCell<Option<Rc<web::Web>>>,
-    /// The HTML file being shown (follows local links).
-    web_path: RefCell<Option<PathBuf>>,
-    /// Web find: matches counted, -1 while unknown.
-    web_matches: Cell<i64>,
+/// Where the keyboard focus is, as the Qt side reports it.
+mod focus {
+    pub const TEXT: u8 = 1;
+    pub const FIND: u8 = 2;
+    pub const WEB: u8 = 3;
 }
 
-static PORTAL: std::sync::Mutex<theme::PortalState> =
-    std::sync::Mutex::new(theme::PortalState { scheme: None, accent: None });
+/// One entry of the sidebar's contents.
+struct Node {
+    title: String,
+    depth: usize,
+    /// Page label, for PDFs.
+    page: String,
+    /// Position in the document, to tell which section is being read.
+    at: Option<(usize, f64)>,
+    act: Act,
+}
 
-fn icon_button(id: &'static str) -> gtk::Button {
-    let cmd = commands::get(id).expect("command");
-    let b = gtk::Button::new();
-    b.add_css_class("icon-btn");
-    b.set_child(Some(&icons::icon(cmd.icon.unwrap_or("file"), 17)));
-    b.set_focus_on_click(false);
-    b.set_can_focus(false);
-    b
+/// The open web page, as Web.qml reports it.
+#[derive(Default)]
+struct Page {
+    path: PathBuf,
+    url: String,
+    title: String,
+    loading: bool,
+    back: bool,
+    forward: bool,
+    zoom: f64,
+    /// Scroll offset and how far down that is (0..1).
+    y: f64,
+    progress: f64,
+    /// Matches found (None while searching) and the current one.
+    matches: Option<u64>,
+    active: u64,
+}
+
+/// What a typed answer is for.
+enum Ask {
+    Password(PathBuf),
+    Page,
+}
+
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(p: &Path) -> Stamp {
+    std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+}
+
+pub struct App {
+    cfg: Config,
+    state: state::State,
+    keymap: Keymap,
+    pal: Palette,
+    desktop: theme::PortalState,
+    view: View,
+    kind: Kind,
+    page: Page,
+    engine: bool,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    /// Events that must reach the interface before the state they come with.
+    first: Vec<UiEvent>,
+    events: Vec<UiEvent>,
+    /// The state the interface has; only differences are sent.
+    shown: Map<String, Value>,
+    stale: bool,
+    thumbs: Vec<Pixels>,
+    thumb_gen: u64,
+    covers: Covers,
+    /// File from the command line, opened by "start".
+    file: Option<PathBuf>,
+    /// The document's file as it was read, to ignore unrelated directory changes.
+    seen: Stamp,
+    find_open: bool,
+    find_text: String,
+    find_case: bool,
+    outline: Option<Vec<Node>>,
+    closed: HashSet<usize>,
+    /// Outline entries shown (indexes), top to bottom.
+    rows: Vec<usize>,
+    section: Option<usize>,
+    tab: &'static str,
+    marks: Vec<(usize, Rect, String, (u8, u8, u8))>,
+    marks_gen: Arc<AtomicU64>,
+    marks_known: bool,
+    modal: Option<&'static str>,
+    picker: Option<Picker>,
+    ask: Option<Ask>,
+    focus_mode: bool,
+    fullscreen: bool,
+    /// View settings to restore when presentation mode ends.
+    presenting: Option<(Opts, Fit, f64)>,
 }
 
 fn home_short(p: &Path) -> String {
-    let s = p.to_string_lossy().to_string();
-    if let Some(home) = dirs::home_dir() {
-        let h = home.to_string_lossy().to_string();
-        if let Some(rest) = s.strip_prefix(&h) {
+    let s = p.to_string_lossy();
+    if let Some(home) = dirs::home_dir()
+        && let Some(rest) = s.strip_prefix(home.to_string_lossy().as_ref()) {
             return format!("~{rest}");
         }
-    }
-    s
+    s.into_owned()
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn percent(z: f64) -> String {
+    format!("{}%", (z * 100.0).round())
 }
 
 impl App {
-    pub fn new(gapp: &gtk::Application) -> Rc<App> {
-        let config = config::load();
-        let window = gtk::ApplicationWindow::new(gapp);
-        window.add_css_class("docview");
-        window.set_title(Some("docview"));
-        window.set_icon_name(Some("docview"));
-        window.set_default_size(1000, 800);
-        window.set_decorated(false);
-
-        // ---- top bar
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        bar.add_css_class("topbar");
-        let mut buttons = HashMap::new();
-        let left = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-        left.add_css_class("group");
-        for id in LEFT {
-            let b = icon_button(id);
-            left.append(&b);
-            buttons.insert(*id, b);
-        }
-        bar.append(&left);
-        let filename = gtk::Label::new(None);
-        filename.add_css_class("filename");
-        filename.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        filename.set_xalign(0.0);
-        filename.set_hexpand(true);
-        filename.set_max_width_chars(1);
-        filename.set_margin_start(4);
-        bar.append(&filename);
-
-        let pagebox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        pagebox.add_css_class("pagebox");
-        pagebox.add_css_class("group");
-        pagebox.set_valign(gtk::Align::Center);
-        let page_entry = gtk::Entry::new();
-        page_entry.add_css_class("page-entry");
-        page_entry.set_width_chars(4);
-        page_entry.set_max_width_chars(6);
-        gtk::prelude::EntryExt::set_alignment(&page_entry, 0.5);
-        page_entry.set_valign(gtk::Align::Center);
-        let page_total = gtk::Label::new(Some("/ 0"));
-        pagebox.append(&page_entry);
-        pagebox.append(&page_total);
-        bar.append(&pagebox);
-
-        let zoom_btn = gtk::Button::with_label("100%");
-        zoom_btn.add_css_class("zoom-btn");
-        zoom_btn.set_focus_on_click(false);
-        zoom_btn.set_can_focus(false);
-        let mut groups = Vec::new();
-        for (group, ids) in RIGHT {
-            let g = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-            g.add_css_class("group");
-            g.set_valign(gtk::Align::Center);
-            for id in *ids {
-                if *id == "#zoom" {
-                    g.append(&zoom_btn);
-                    continue;
-                }
-                let b = icon_button(id);
-                g.append(&b);
-                buttons.insert(*id, b);
-            }
-            bar.append(&g);
-            groups.push((*group, g));
-        }
-        // The bar never sets the window's minimum width: a window that asks for more than a
-        // tiling compositor gives it waits for a resize that never comes, and GTK stops
-        // drawing. Groups that do not fit are hidden instead (`responsive`).
-        let bar_clip = gtk::ScrolledWindow::new();
-        bar_clip.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
-        bar_clip.set_propagate_natural_height(true);
-        bar_clip.set_child(Some(&bar));
-        let handle = gtk::WindowHandle::new();
-        handle.set_child(Some(&bar_clip));
-
-        // ---- document area
-        let view = DocView::new();
-        let scroller = gtk::ScrolledWindow::new();
-        scroller.set_child(Some(&view));
-        scroller.set_vexpand(true);
-        scroller.set_hexpand(true);
-        let empty = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        empty.add_css_class("empty");
-        empty.set_halign(gtk::Align::Center);
-        empty.set_valign(gtk::Align::Center);
-        let stack = gtk::Stack::new();
-        // Scrollable, so a long recent-files list never sets the window's minimum size.
-        let empty_scroll = gtk::ScrolledWindow::new();
-        empty_scroll.set_child(Some(&empty));
-        stack.add_named(&empty_scroll, Some("empty"));
-        stack.add_named(&scroller, Some("doc"));
-        stack.set_vexpand(true);
-        stack.set_hhomogeneous(false);
-        stack.set_vhomogeneous(false);
-
-        // ---- find bar
-        let fb = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        fb.add_css_class("findbar");
-        let find_entry = gtk::Entry::new();
-        find_entry.set_placeholder_text(Some("Find"));
-        let find_case = gtk::ToggleButton::new();
-        find_case.set_child(Some(&icons::icon("case", 17)));
-        find_case.add_css_class("icon-btn");
-        find_case.set_tooltip_text(Some("Match case"));
-        find_case.set_focus_on_click(false);
-        let prev = gtk::Button::new();
-        prev.set_child(Some(&icons::icon("up", 17)));
-        prev.add_css_class("icon-btn");
-        prev.set_focus_on_click(false);
-        let next = gtk::Button::new();
-        next.set_child(Some(&icons::icon("down", 17)));
-        next.add_css_class("icon-btn");
-        next.set_focus_on_click(false);
-        let find_count = gtk::Label::new(None);
-        find_count.add_css_class("count");
-        find_count.set_hexpand(true);
-        find_count.set_xalign(0.0);
-        let close = gtk::Button::new();
-        close.set_child(Some(&icons::icon("close", 15)));
-        close.add_css_class("icon-btn");
-        close.set_focus_on_click(false);
-        for w in [find_entry.upcast_ref::<gtk::Widget>(), find_case.upcast_ref(), prev.upcast_ref(), next.upcast_ref(), find_count.upcast_ref(), close.upcast_ref()] {
-            fb.append(w);
-        }
-        let findbar = gtk::Revealer::new();
-        findbar.set_child(Some(&fb));
-        findbar.set_transition_type(gtk::RevealerTransitionType::None);
-        // Hidden, not just unrevealed: an unrevealed Revealer without a transition keeps its height.
-        findbar.set_visible(false);
-
-        // ---- status bar
-        let status = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        status.add_css_class("statusbar");
-        let status_left = gtk::Label::new(None);
-        status_left.set_hexpand(true);
-        status_left.set_xalign(0.0);
-        status_left.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        let status_right = gtk::Label::new(None);
-        status.append(&status_left);
-        status.append(&status_right);
-
-        let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        col.append(&handle);
-        col.append(&stack);
-        col.append(&findbar);
-        col.append(&status);
-        let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(&col));
-        let modal = Modal::new();
-        let toast = Toast::new();
-        overlay.add_overlay(&toast.label);
-        overlay.add_overlay(&modal.scrim);
-        window.set_child(Some(&overlay));
-        modal.return_focus.replace(Some(view.clone().upcast()));
-
-        let css = gtk::CssProvider::new();
-        gtk::style_context_add_provider_for_display(&gtk::prelude::WidgetExt::display(&window), &css, gtk::STYLE_PROVIDER_PRIORITY_USER);
-
-        let keymap = Keymap::new(&config.keys);
-        let app = Rc::new(App {
-            window,
-            topbar: handle,
-            bar,
-            bar_clip,
-            responsive_pending: Cell::new(false),
-            statusbar: status,
-            view,
-            stack,
-            filename,
-            page_entry,
-            page_total,
-            pagebox,
-            zoom_btn,
-            buttons,
-            groups,
-            status_left,
-            status_right,
-            findbar,
-            find_entry,
-            find_case,
-            find_count,
-            empty,
-            modal,
-            toast,
-            css,
-            config: RefCell::new(config),
-            state: RefCell::new(state::load()),
-            keymap: RefCell::new(keymap),
-            palette: RefCell::new(Palette::from_theme(&theme::current("system", Default::default(), &Default::default()))),
-            portal: &PORTAL,
-            monitors: RefCell::new(Vec::new()),
-            reload_timer: RefCell::new(None),
-            hover: RefCell::new(None),
-            focus_mode: Cell::new(false),
-            find_timer: RefCell::new(None),
-            presenting: RefCell::new(None),
-            kind: Cell::new(Kind::Empty),
-            web: RefCell::new(None),
-            web_path: RefCell::new(None),
-            web_matches: Cell::new(-1),
-        });
-        app.wire(&prev, &next, &close);
-        app.apply_theme();
-        app.watch_theme();
+    pub fn new(cfg: Config, file: Option<PathBuf>) -> App {
+        let (tx, rx) = channel();
+        let desktop = theme::PortalState::default();
+        let pal = Palette::from_theme(&theme::current(&cfg.app.mode, desktop, &cfg.theme));
+        let mut app = App {
+            keymap: Keymap::new(&cfg.keys),
+            state: state::load(),
+            view: View::new(tx.clone()),
+            cfg,
+            pal,
+            desktop,
+            kind: Kind::Empty,
+            page: Page::default(),
+            engine: false,
+            tx,
+            rx,
+            first: Vec::new(),
+            events: Vec::new(),
+            shown: Map::new(),
+            stale: true,
+            thumbs: Vec::new(),
+            thumb_gen: 0,
+            covers: Covers::default(),
+            file,
+            seen: None,
+            find_open: false,
+            find_text: String::new(),
+            find_case: false,
+            outline: None,
+            closed: HashSet::new(),
+            rows: Vec::new(),
+            section: None,
+            tab: "contents",
+            marks: Vec::new(),
+            marks_gen: Arc::new(AtomicU64::new(0)),
+            marks_known: false,
+            modal: None,
+            picker: None,
+            ask: None,
+            focus_mode: false,
+            fullscreen: false,
+            presenting: None,
+        };
+        app.view.set_cache_limit(app.cfg.app.cache_mb);
         app.apply_view_config();
-        app.refresh_tooltips();
-        app.build_empty();
-        app.apply_bars();
-        app.apply_kind();
-        app.refresh();
         app
     }
 
-    // ---------------------------------------------------------------- wiring
+    // ---------------------------------------------------------------- events
 
-    fn wire(self: &Rc<Self>, prev: &gtk::Button, next: &gtk::Button, close: &gtk::Button) {
-        for (id, b) in &self.buttons {
-            let (w, id) = (Rc::downgrade(self), *id);
-            b.connect_clicked(move |_| {
-                if let Some(a) = w.upgrade() {
-                    a.run(id);
-                }
-            });
+    fn emit(&mut self, name: &str, data: Value) {
+        self.events.push(UiEvent { name: name.into(), data: data.to_string() });
+    }
+
+    fn toast(&mut self, text: impl Into<String>) {
+        self.emit("toast", json!({"text": text.into()}));
+    }
+
+    fn focus(&mut self, what: &str) {
+        self.emit("focus", json!({"what": what}));
+    }
+
+    pub fn take_events(&mut self) -> Vec<UiEvent> {
+        self.view_changes();
+        let mut out = std::mem::take(&mut self.first);
+        if std::mem::take(&mut self.stale) {
+            self.track_section();
+            let now = self.ui_state();
+            let diff: Map<String, Value> = now.iter().filter(|(k, v)| self.shown.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            if !diff.is_empty() {
+                out.push(UiEvent { name: "state".into(), data: Value::Object(diff).to_string() });
+                self.shown = now;
+            }
         }
-        // Right-click on the highlight button: pick the color (left click uses the last one).
-        if let Some(b) = self.buttons.get("highlight") {
-            let w = Rc::downgrade(self);
-            let click = gtk::GestureClick::new();
-            click.set_button(gdk::BUTTON_SECONDARY);
-            click.connect_pressed(move |g, _, _, _| {
-                g.set_state(gtk::EventSequenceState::Claimed);
-                if let (Some(a), Some(b)) = (w.upgrade(), g.widget()) {
-                    a.highlight_menu(&b);
-                }
-            });
-            b.add_controller(click);
-            b.set_tooltip_text(Some("Highlight (right-click for color)"));
+        out.append(&mut self.events);
+        out
+    }
+
+    /// Everything the interface shows that is not a list or a dialog.
+    fn ui_state(&self) -> Map<String, Value> {
+        let v = &self.view;
+        let html = self.kind == Kind::Html;
+        let path = self.path();
+        let name = match &path {
+            Some(_) if html && !self.page.title.is_empty() => self.page.title.clone(),
+            Some(p) => file_name(p),
+            None => String::new(),
+        };
+        let dir = path.as_deref().and_then(Path::parent).map(home_short).unwrap_or_default();
+        let (page, label) = if self.kind == Kind::Pdf { (v.current_page(), v.page_label(v.current_page())) } else { (0, String::new()) };
+        let o = v.opts();
+        let zoom = if html { self.page.zoom } else { v.zoom() };
+        let pop = v.popup_anchor().filter(|_| self.modal.is_none() && self.kind == Kind::Pdf);
+        let r = pop.unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+        let color = v.picked_color().map(|c| style::hex([c.0, c.1, c.2])).unwrap_or_default();
+        let hover = v.hover_link().unwrap_or_default();
+        let state = json!({
+            "kind": match self.kind { Kind::Empty => "", Kind::Pdf => "pdf", Kind::Html => "html" },
+            "name": name,
+            "dir": dir,
+            "title": if name.is_empty() { "docview".to_string() } else { format!("{name} - docview") },
+            "page": page,
+            "label": label,
+            "pages": v.n_pages(),
+            "ratio": v.page_ratio(),
+            "progress": (self.page.progress * 100.0).round(),
+            "zoom": percent(zoom),
+            "fit": v.fit().name(),
+            "dual": o.dual,
+            "continuous": o.continuous,
+            "night": self.cfg.view.night,
+            "back": if html { self.page.back } else { v.can_go_back() },
+            "forward": if html { self.page.forward } else { v.can_go_forward() },
+            "loading": html && self.page.loading,
+            "bar": self.cfg.app.topbar && !self.focus_mode,
+            "bare": self.focus_mode,
+            "side": self.side_open(),
+            "tab": self.tab,
+            "section": self.section,
+            "thumbs": self.thumb_gen,
+            "find": self.find_open,
+            "findCase": self.find_case,
+            "matches": self.find_status(),
+            "hover": hover,
+            "pop": pop.is_some(),
+            "popX": (r.x0 + r.x1) / 2.0,
+            "popTop": r.y0,
+            "popBottom": r.y1,
+            "popColor": color,
+        });
+        match state {
+            Value::Object(m) => m,
+            _ => Map::new(),
         }
-        {
-            let w = Rc::downgrade(self);
-            self.zoom_btn.connect_clicked(move |_| {
-                if let Some(a) = w.upgrade() {
-                    a.run("zoom-pick");
-                }
-            });
-        }
-        // View -> bars
-        {
-            let w = Rc::downgrade(self);
-            self.view.connect_change(move |c| {
-                if let Some(a) = w.upgrade() {
-                    a.on_view_change(c);
-                }
-            });
-        }
-        // Page entry
-        {
-            let w = Rc::downgrade(self);
-            self.page_entry.connect_activate(move |e| {
-                let Some(a) = w.upgrade() else { return };
-                let target = a.view.doc().and_then(|d| d.find_page(&e.text()));
-                match target {
-                    Some(p) => a.view.go_to_page(p),
-                    None => a.toast.show("No such page"),
-                }
-                a.view.grab_focus();
-                a.refresh();
-            });
-        }
-        {
-            let w = Rc::downgrade(self);
-            let fc = gtk::EventControllerFocus::new();
-            fc.connect_leave(move |_| {
-                if let Some(a) = w.upgrade() {
-                    a.refresh();
-                }
-            });
-            self.page_entry.add_controller(fc);
-        }
-        // Find bar
-        {
-            let w = Rc::downgrade(self);
-            self.find_entry.connect_changed(move |_| {
-                let Some(a) = w.upgrade() else { return };
-                // Searching is on a worker thread, but debounce typing a little anyway.
-                if let Some(t) = a.find_timer.take() {
-                    t.remove();
-                }
-                let w2 = Rc::downgrade(&a);
-                let id = glib::timeout_add_local_once(std::time::Duration::from_millis(180), move || {
-                    if let Some(a) = w2.upgrade() {
-                        a.find_timer.take();
-                        a.start_find();
-                    }
-                });
-                a.find_timer.replace(Some(id));
-            });
-        }
-        {
-            let w = Rc::downgrade(self);
-            self.find_entry.connect_activate(move |_| {
-                let Some(a) = w.upgrade() else { return };
-                if a.find_timer.borrow().is_some() {
-                    if let Some(t) = a.find_timer.take() {
-                        t.remove();
-                    }
-                    a.start_find();
-                } else {
-                    a.find_step(1);
-                }
-            });
-        }
-        {
-            let w = Rc::downgrade(self);
-            self.find_case.connect_toggled(move |_| {
-                if let Some(a) = w.upgrade() {
-                    a.start_find();
-                }
-            });
-        }
-        for (b, id) in [(prev, "find-prev"), (next, "find-next"), (close, "escape")] {
-            let w = Rc::downgrade(self);
-            b.connect_clicked(move |_| {
-                if let Some(a) = w.upgrade() {
-                    if id == "escape" {
-                        a.close_find();
-                    } else {
-                        a.run(id);
+    }
+
+    fn view_changes(&mut self) {
+        for c in self.view.take_changes() {
+            self.stale = true;
+            match c {
+                Change::Find => {}
+                Change::Annotations => {
+                    self.thumb_gen += 1;
+                    self.marks_known = false;
+                    if self.side_open() && self.tab == "marks" {
+                        self.load_marks();
                     }
                 }
-            });
+                Change::Message(m) => self.toast(m),
+                Change::OpenUri(u) => crate::launch_uri(&u),
+                Change::OpenFile(f) => self.open_linked(&f),
+                Change::Selected(t) => self.emit("copy", json!({"text": t, "primary": true})),
+            }
         }
-        // Keys: one handler in the capture phase, like allwrite's global keydown.
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        {
-            let w = Rc::downgrade(self);
-            keys.connect_key_pressed(move |c, kv, code, state| {
-                let Some(a) = w.upgrade() else { return glib::Propagation::Proceed };
-                a.on_key(c, kv, code, state)
-            });
-        }
-        self.window.add_controller(keys);
+    }
+
+    // ---------------------------------------------------------------- input from Qt
+
+    pub fn key(&mut self, key: i32, mods: u32, on: u8) -> bool {
+        let combos = keymap::combos(key, mods);
+        let Some(combo) = combos.first().cloned() else { return false };
+        let hit = combos.iter().find_map(|c| self.keymap.lookup(c));
         if crate::debug() {
-            let c = gtk::GestureClick::new();
-            c.set_button(0);
-            c.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let win = self.window.clone();
-            c.connect_pressed(move |_, n, x, y| {
-                let target = win.pick(x, y, gtk::PickFlags::DEFAULT).map(|w| w.type_().name().to_string());
-                eprintln!("press n={n} at {x:.0},{y:.0} on {target:?}");
-            });
-            self.window.add_controller(c);
+            eprintln!("key {combo} -> {hit:?} (focus {on})");
         }
-        // Drag and drop files onto the window.
-        let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
-        {
-            let w = Rc::downgrade(self);
-            drop.connect_drop(move |_, value, _, _| {
-                let Some(a) = w.upgrade() else { return false };
-                let Ok(list) = value.get::<gdk::FileList>() else { return false };
-                if let Some(path) = list.files().first().and_then(|f| f.path()) {
-                    a.open_path(&path, None);
+        if self.modal.is_some() {
+            // Dialogs handle their own keys.
+            if combo == "Escape" || (self.modal == Some("menu") && hit == Some("menu")) {
+                self.close_modal();
+                return true;
+            }
+            return false;
+        }
+        // Plain typing and the usual editing keys stay with a text field or web page; docview
+        // keeps its Ctrl / Alt / F-key commands.
+        let plain = !combo.starts_with("Ctrl+") && !combo.starts_with("Alt+") && !(combo.trim_start_matches("Shift+").starts_with('F') && combo.trim_start_matches("Shift+").len() > 1);
+        const EDITING: &[&str] = &[
+            "Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+A", "Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+Y", "Ctrl+Left", "Ctrl+Right", "Ctrl+Backspace",
+            "Ctrl+Delete", "Ctrl+Shift+Left", "Ctrl+Shift+Right", "Ctrl+Home", "Ctrl+End",
+        ];
+        match on {
+            focus::TEXT | focus::FIND => {
+                if combo == "Escape" {
+                    if on == focus::FIND { self.close_find() } else { self.focus("view") }
+                    self.stale = true;
                     return true;
                 }
-                false
-            });
-        }
-        self.window.add_controller(drop);
-        // Remember the position on close.
-        {
-            let w = Rc::downgrade(self);
-            self.window.connect_close_request(move |_| {
-                if let Some(a) = w.upgrade() {
-                    a.save_position();
+                if on == focus::FIND && matches!(combo.as_str(), "Shift+Enter" | "Down" | "Up") {
+                    self.run(if combo == "Down" { "find-next" } else { "find-prev" }, "");
+                    return true;
                 }
-                glib::Propagation::Proceed
-            });
-        }
-        // Narrow windows drop button groups, like allwrite's media queries. The bar's
-        // viewport width changes on every resize; act on it after layout, never during.
-        {
-            let w = Rc::downgrade(self);
-            self.bar_clip.hadjustment().connect_changed(move |_| {
-                if let Some(a) = w.upgrade() {
-                    a.queue_responsive();
+                if plain || EDITING.contains(&combo.as_str()) {
+                    return false;
                 }
-            });
-        }
-    }
-
-    fn queue_responsive(self: &Rc<Self>) {
-        if self.responsive_pending.replace(true) {
-            return;
-        }
-        let w = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
-            if let Some(a) = w.upgrade() {
-                a.responsive_pending.set(false);
-                a.responsive();
             }
-        });
-    }
-
-    /// Show as many button groups as fit, dropping the least needed first.
-    fn responsive(&self) {
-        let avail = self.bar_clip.width();
-        if avail <= 0 {
-            return;
-        }
-        let html = self.is_web();
-        // Least needed first; the bool says whether it belongs to this kind of document.
-        let order: [(gtk::Widget, bool); 6] = [
-            (self.group("view").clone().upcast(), true),
-            (self.group("web").clone().upcast(), html),
-            (self.group("tools").clone().upcast(), true),
-            (self.group("zoom").clone().upcast(), true),
-            (self.pagebox.clone().upcast(), !html),
-            (self.buttons["forward"].clone().upcast(), true),
-        ];
-        for (w, ok) in &order {
-            w.set_visible(*ok);
-        }
-        for (w, ok) in &order {
-            // The filename is ellipsized; leave it room for a few characters.
-            if self.bar.measure(gtk::Orientation::Horizontal, -1).1 + 60 <= avail {
-                break;
-            }
-            if *ok {
-                w.set_visible(false);
-            }
-        }
-    }
-
-    fn group(&self, name: &str) -> &gtk::Box {
-        &self.groups.iter().find(|(n, _)| *n == name).expect("group").1
-    }
-
-    /// Top bar and status bar visibility from focus mode and the `topbar` setting.
-    fn apply_bars(&self) {
-        let focus = self.focus_mode.get();
-        self.topbar.set_visible(!focus && self.config.borrow().app.topbar);
-        self.statusbar.set_visible(!focus);
-    }
-
-    fn on_key(self: &Rc<Self>, c: &gtk::EventControllerKey, kv: gdk::Key, code: u32, state: gdk::ModifierType) -> glib::Propagation {
-        let unshifted = gtk::prelude::WidgetExt::display(&self.window)
-            .map_keycode(code)
-            .and_then(|v| v.into_iter().find(|(k, _)| k.group() == c.group() as i32 && k.level() == 0).map(|(_, kv)| kv));
-        let Some(combo) = keymap::combo_from_event(kv, unshifted, state) else { return glib::Propagation::Proceed };
-        if crate::debug() {
-            eprintln!("key {combo} -> {:?}", self.keymap.borrow().lookup(&combo));
-        }
-        if self.modal.is_open() {
-            if combo == "Escape" {
-                self.modal.close();
-                return glib::Propagation::Stop;
-            }
-            return glib::Propagation::Proceed;
-        }
-        let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
-        let in_text = focus.as_ref().map(|f| f.is::<gtk::Text>() || f.is::<gtk::Editable>()).unwrap_or(false);
-        if in_text {
-            let in_find = focus.as_ref().map(|f| f.is_ancestor(&self.find_entry)).unwrap_or(false);
-            if combo == "Escape" {
-                if in_find {
-                    self.close_find();
-                } else {
-                    self.view.grab_focus();
-                    self.refresh();
+            focus::WEB => {
+                let ours = combo == "Escape" && (self.find_open || self.focus_mode || self.fullscreen);
+                if (plain && !ours) || EDITING.contains(&combo.as_str()) {
+                    return false;
                 }
-                return glib::Propagation::Stop;
             }
-            if in_find && (combo == "Shift+Enter" || combo == "Down" || combo == "Up") {
-                self.find_step(if combo == "Shift+Enter" || combo == "Up" { -1 } else { 1 });
-                return glib::Propagation::Stop;
+            _ => {}
+        }
+        match hit {
+            // The start screen has its own plain keys (arrows, Enter).
+            Some(id) if self.kind != Kind::Empty || !plain || applies(id, self.kind) => {
+                self.run(id, "");
+                true
             }
-            // Plain typing and the usual text editing keys stay with the entry.
-            let editing = [
-                "Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+A", "Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+Y", "Ctrl+Left", "Ctrl+Right",
-                "Ctrl+Backspace", "Ctrl+Delete", "Ctrl+Shift+Left", "Ctrl+Shift+Right",
-            ];
-            let plain = !combo.starts_with("Ctrl+") && !combo.starts_with("Alt+") && !(combo.starts_with('F') && combo.len() <= 3);
-            if plain || editing.contains(&combo.as_str()) {
-                return glib::Propagation::Proceed;
+            _ => false,
+        }
+    }
+
+    pub fn press(&mut self, clicks: i32, x: f64, y: f64, shift: bool) {
+        self.view.press(clicks, x, y, shift);
+        self.stale = true;
+    }
+    pub fn drag_to(&mut self, x: f64, y: f64, x0: f64, y0: f64) {
+        self.view.drag_to(x, y, x0, y0);
+        self.stale = true;
+    }
+    pub fn pan_start(&mut self) {
+        self.view.pan_start();
+    }
+    pub fn release(&mut self) {
+        self.view.release();
+        self.stale = true;
+    }
+    pub fn hover(&mut self, x: f64, y: f64) -> i32 {
+        let before = self.view.hover_link().map(String::from);
+        let c = self.view.hover(x, y);
+        self.stale |= before.as_deref() != self.view.hover_link();
+        c
+    }
+    pub fn leave(&mut self) {
+        self.stale |= self.view.hover_link().is_some();
+        self.view.leave();
+    }
+    pub fn scroll_by(&mut self, dx: f64, dy: f64) -> bool {
+        self.stale = true;
+        self.view.scroll_by(dx, dy)
+    }
+    pub fn scroll_to(&mut self, x: f64, y: f64) {
+        self.stale = true;
+        self.view.scroll_to(x, y);
+    }
+    pub fn scroll_info(&self) -> Scroll {
+        let (x, y, max_x, max_y) = self.view.scroll_info();
+        let (view_w, view_h) = self.view.size();
+        Scroll { x, y, max_x, max_y, view_w, view_h }
+    }
+    pub fn autoscroll(&mut self, dt: f64) -> bool {
+        let on = self.view.autoscroll(dt);
+        self.stale |= on;
+        on
+    }
+    pub fn zoom_live(&mut self, factor: f64, x: f64, y: f64) {
+        self.stale = true;
+        self.view.zoom_live(factor, x, y);
+    }
+    pub fn zoom_settle(&mut self) {
+        self.view.zoom_settle();
+    }
+    pub fn resize(&mut self, w: f64, h: f64, scale: f64) {
+        self.stale = true;
+        self.view.resize(w, h, scale);
+    }
+    pub fn frame(&mut self) -> Frame {
+        self.view.frame()
+    }
+    pub fn take_dirty(&mut self) -> bool {
+        self.view.take_dirty()
+    }
+    /// Whether there is something new to draw.
+    pub fn frame_wanted(&self) -> bool {
+        self.view.is_dirty()
+    }
+    pub fn take_thumbs(&mut self) -> Vec<Pixels> {
+        std::mem::take(&mut self.thumbs)
+    }
+    pub fn textures_lost(&mut self) {
+        self.view.textures_lost();
+    }
+
+    /// Take what the worker threads sent.
+    pub fn pump(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Tile(t) => self.view.on_rendered(t),
+                Msg::Thumb(Thumb { req, w, h, data }) => self.thumbs.push(Pixels { id: req, w, h, data }),
+                Msg::Found { generation, page, rects } => {
+                    self.view.on_found(generation, page, rects);
+                    self.stale = true;
+                }
+                Msg::Marks { generation, marks } => {
+                    if generation == self.marks_gen.load(Ordering::SeqCst) {
+                        self.marks = marks;
+                        self.marks_known = true;
+                        self.send_marks();
+                    }
+                }
             }
         }
-        if self.is_web() {
-            // A web page gets typing, scrolling and editing keys, like in a browser; docview
-            // keeps its Ctrl / Alt / F-key commands.
-            let plain = !combo.starts_with("Ctrl+") && !combo.starts_with("Alt+") && !(combo.starts_with('F') && combo.len() <= 3);
-            let editing = ["Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+A", "Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+Y"];
-            let ours = combo == "Escape" && (self.findbar.is_visible() || self.focus_mode.get() || self.window.is_fullscreen());
-            if (plain && !ours) || editing.contains(&combo.as_str()) {
-                return glib::Propagation::Proceed;
-            }
+    }
+
+    pub fn thumb(&mut self, id: u64, what: &str, width: i32) {
+        if let Some(p) = what.strip_prefix("cover/") {
+            self.covers.add(id, PathBuf::from(p), width, &self.tx);
+        } else if let Some(n) = what.rsplit('/').next().and_then(|n| n.parse().ok()) {
+            self.view.renderer().thumb(id, n, width);
         }
-        let id = self.keymap.borrow().lookup(&combo);
-        match id {
-            Some(id) => {
-                self.run(id);
-                glib::Propagation::Stop
-            }
-            None => glib::Propagation::Proceed,
-        }
+    }
+    pub fn cancel_thumb(&mut self, id: u64) {
+        self.view.renderer().cancel_thumb(id);
+    }
+
+    pub fn closing(&mut self) {
+        self.save_position();
     }
 
     // ---------------------------------------------------------------- theme
 
-    fn apply_theme(&self) {
-        let theme = {
-            let c = self.config.borrow();
-            theme::current(&c.app.mode, *self.portal.lock().unwrap(), &c.theme)
-        };
-        let pal = Palette::from_theme(&theme);
-        self.css.load_from_string(&pal.css(&self.config.borrow().app.font));
-        self.palette.replace(pal);
+    pub fn desktop_theme(&mut self, dark: bool) {
+        self.desktop.scheme = Some(if dark { 1 } else { 2 });
+        self.apply_theme();
+    }
+
+    pub fn theme_file_changed(&mut self) {
+        self.apply_theme();
+    }
+
+    fn apply_theme(&mut self) {
+        let t = theme::current(&self.cfg.app.mode, self.desktop, &self.cfg.theme);
+        let pal = Palette::from_theme(&t);
+        if pal != self.pal {
+            self.pal = pal;
+            self.send_theme();
+        }
+    }
+
+    fn send_theme(&mut self) {
+        let mut m: Map<String, Value> = self.pal.ui().into_iter().map(|(k, v)| (k.to_string(), Value::String(v))).collect();
+        m.insert("dark".into(), self.pal.dark.into());
+        m.insert("swatches".into(), self.swatches());
+        m.insert("font".into(), self.cfg.app.font.clone().into());
+        self.emit("theme", Value::Object(m));
         self.apply_view_colors();
     }
 
-    fn apply_view_colors(&self) {
-        let pal = self.palette.borrow().clone();
-        let f = |c: style::Rgb, a: f32| gdk::RGBA::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, a);
-        let night = self.config.borrow().view.night;
-        let colors = Colors {
-            bg: f(pal.bg, 1.0),
-            page: f([255, 255, 255], 1.0),
-            border: f(pal.border, 1.0),
-            selection: f(pal.accent, 0.3),
-            find: f(pal.c[3], 0.4),
-            find_current: f(pal.accent, 0.45),
-        };
-        if let Some(w) = self.web() {
-            w.set_night(night);
-        }
-        let recolor = night.then_some(Recolor { bg: pal.bg, fg: pal.fg });
-        self.view.set_colors(colors, recolor);
-        let hl = self.config.borrow().app.highlight.clone();
-        let rgb = pal.resolve(&hl).unwrap_or(pal.c[3]);
-        self.view.set_highlight_color((rgb[0], rgb[1], rgb[2]));
-    }
-
-    fn watch_theme(self: &Rc<Self>) {
-        // pywal: follow colors.json (wal rewrites it on every wallpaper change).
-        if let Some(dir) = theme::wal_dir() {
-            let file = gio::File::for_path(&dir);
-            if let Ok(m) = file.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
-                let w = Rc::downgrade(self);
-                m.connect_changed(move |_, f, other, ev| {
-                    let hit = |f: Option<&gio::File>| f.and_then(|f| f.basename()).map(|n| n == Path::new("colors.json")).unwrap_or(false);
-                    if !(hit(Some(f)) || hit(other)) {
-                        return;
-                    }
-                    if matches!(ev, gio::FileMonitorEvent::ChangesDoneHint | gio::FileMonitorEvent::Created | gio::FileMonitorEvent::MovedIn | gio::FileMonitorEvent::Renamed)
-                        && let Some(a) = w.upgrade() {
-                            a.apply_theme();
-                        }
-                });
-                self.monitors.borrow_mut().push(m);
+    /// The highlight colors to choose from, each shown once.
+    fn swatches(&self) -> Value {
+        let mut seen: Vec<Rgb> = Vec::new();
+        let mut out = Vec::new();
+        for slot in HL_COLORS {
+            let rgb = self.pal.resolve(slot).unwrap_or(self.pal.c[3]);
+            let current = *slot == self.cfg.app.highlight;
+            if seen.contains(&rgb) && !current {
+                continue;
             }
+            seen.push(rgb);
+            out.push(json!({"slot": slot, "hex": style::hex(rgb), "name": style::color_name(rgb), "current": current}));
         }
-        // XDG portal (dark / light, accent) only matters without pywal.
-        if theme::wal_file().map(|p| !p.exists()).unwrap_or(true) {
-            let w = Rc::downgrade(self);
-            let ctx = glib::MainContext::default();
-            theme::init_portal(self.portal, move || {
-                let w = w.clone();
-                ctx.invoke_local(move || {
-                    if let Some(a) = w.upgrade() {
-                        a.apply_theme();
-                    }
-                });
-            });
-            self.apply_theme();
-        }
+        Value::Array(out)
     }
 
-    fn apply_view_config(&self) {
-        let c = self.config.borrow().clone();
-        self.view.set_cache_limit(c.app.cache_mb);
-        self.view.set_opts(Opts { continuous: c.view.continuous, dual: c.view.dual, cover: c.view.cover });
-        match Fit::parse(&c.view.fit) {
-            Fit::None => self.view.set_zoom(c.view.zoom, None),
+    fn apply_view_colors(&mut self) {
+        let p = &self.pal;
+        let colors = Colors { page_edge: style::mix(p.bg, p.fg, 0.14), accent: p.accent, find: p.c[3] };
+        let recolor = self.cfg.view.night.then_some(Recolor { bg: p.bg, fg: p.fg });
+        let rgb = p.resolve(&self.cfg.app.highlight).unwrap_or(p.c[3]);
+        self.view.set_colors(colors, recolor);
+        self.view.set_highlight_color((rgb[0], rgb[1], rgb[2]));
+        self.thumb_gen += 1;
+        self.stale = true;
+    }
+
+    fn apply_view_config(&mut self) {
+        let c = &self.cfg.view;
+        self.view.set_opts(Opts { continuous: c.continuous, dual: c.dual, cover: c.cover });
+        match Fit::parse(&c.fit) {
+            Fit::None => self.view.set_zoom(c.zoom, None),
             f => self.view.set_fit(f),
         }
     }
 
-    fn save_config(&self) {
-        if let Err(e) = config::save(&self.config.borrow()) {
-            self.toast.show(&format!("Could not save settings: {e}"));
+    fn save_config(&mut self) {
+        if let Err(e) = config::save(&self.cfg) {
+            self.toast(format!("Could not save settings: {e}"));
         }
-    }
-
-    /// Dev hook: pointer gesture on the document view (view coordinates).
-    pub fn simulate(&self, n: i32, from: (f64, f64), to: Option<(f64, f64)>) {
-        self.view.simulate(n, from, to);
-        self.refresh();
-    }
-
-    /// Top-bar buttons that show as active, for the dev hooks.
-    /// Window size vs. the minimum its content asks for (a minimum larger than the tile the
-    /// compositor gives the window stalls drawing), for DOCVIEW_DEBUG.
-    pub fn debug_sizes(&self) -> String {
-        let (mw, _) = (self.window.measure(gtk::Orientation::Horizontal, -1).0, ());
-        let mh = self.window.measure(gtk::Orientation::Vertical, -1).0;
-        let bar = self.bar.measure(gtk::Orientation::Horizontal, -1);
-        let hidden: Vec<&str> = self.groups.iter().filter(|(_, g)| !g.is_visible()).map(|(n, _)| *n).collect();
-        format!(
-            "window {}x{} min {mw}x{mh}; bar min/nat {}/{} in {}; hidden groups {hidden:?}",
-            self.window.width(),
-            self.window.height(),
-            bar.0,
-            bar.1,
-            self.bar_clip.width()
-        ) + &format!(
-            "; heights: top {} stack {} find {} status {}",
-            self.topbar.height(),
-            self.stack.height(),
-            self.findbar.height(),
-            self.statusbar.height()
-        )
-    }
-
-    pub fn active_buttons(&self) -> Vec<&'static str> {
-        let mut v: Vec<&'static str> = self.buttons.iter().filter(|(_, b)| b.has_css_class("active")).map(|(id, _)| *id).collect();
-        v.sort();
-        v
-    }
-
-    /// Theme background, for the snapshot dev hook.
-    pub fn window_bg(&self) -> Option<gdk::RGBA> {
-        let c = self.palette.borrow().bg;
-        Some(gdk::RGBA::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0))
     }
 
     // ---------------------------------------------------------------- documents
 
-    pub fn open_path(self: &Rc<Self>, path: &Path, password: Option<String>) {
+    /// The file on screen, PDF or HTML.
+    fn path(&self) -> Option<PathBuf> {
+        match self.kind {
+            Kind::Html => Some(self.page.path.clone()),
+            _ => self.view.doc().map(|d| d.path.clone()),
+        }
+    }
+
+    pub fn open_path(&mut self, path: &Path, password: Option<String>) {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if web::is_html(&path) {
             self.open_html(&path);
@@ -780,18 +578,17 @@ impl App {
         match Doc::open(&path, password.as_deref()) {
             Ok(doc) => {
                 self.save_position();
-                self.drop_web();
-                self.set_kind(Kind::Pdf);
-                let pos = if self.config.borrow().app.restore_position { self.state.borrow().position(&path).cloned() } else { None };
+                self.kind = Kind::Pdf;
+                self.page = Page::default();
+                self.forget_lists();
+                let pos = if self.cfg.app.restore_position { self.state.position(&path).cloned() } else { None };
                 if let Some(p) = &pos {
-                    let opts = Opts { continuous: p.continuous, dual: p.dual, cover: self.view.opts().cover };
-                    self.view.set_opts(opts);
+                    let cover = self.view.opts().cover;
+                    self.view.set_opts(Opts { continuous: p.continuous, dual: p.dual, cover });
                     match (Fit::parse(&p.fit), p.zoom) {
-                        (Fit::None, Some(z)) => {
-                            self.view.set_fit(Fit::None);
-                            self.view.set_zoom(z, None);
-                        }
-                        (f, _) => self.view.set_fit(if f == Fit::None { Fit::Width } else { f }),
+                        (Fit::None, Some(z)) => self.view.set_zoom(z, None),
+                        (Fit::None, None) => self.view.set_fit(Fit::Width),
+                        (f, _) => self.view.set_fit(f),
                     }
                 } else {
                     // New document: back to the configured defaults.
@@ -799,1418 +596,1199 @@ impl App {
                 }
                 let rotation = pos.as_ref().map(|p| p.rotation).unwrap_or(0);
                 let place = pos.map(|p| Place { page: p.page, y: p.offset });
-                self.view.set_doc(Some(doc), place);
+                self.view.set_doc(Some(doc), None);
                 let delta = rotation as i32 - self.view.rotation() as i32;
                 if delta != 0 {
                     self.view.rotate(delta);
                 }
-                self.state.borrow_mut().touch_recent(&path);
-                self.state.borrow().save();
-                self.stack.set_visible_child_name("doc");
-                self.watch_file(&path);
-                self.view.grab_focus();
-                if self.findbar.reveals_child() && !self.find_entry.text().is_empty() {
-                    self.start_find();
+                if let Some(p) = place {
+                    self.view.start_at(p);
                 }
-                self.refresh();
+                self.opened(&path);
+                if self.find_open && !self.find_text.is_empty() {
+                    self.view.find(&self.find_text.clone(), self.find_case);
+                }
             }
-            Err(OpenError::NeedsPassword) | Err(OpenError::BadPassword) => {
-                let wrong = password.is_some();
-                let w = Rc::downgrade(self);
-                let p = path.clone();
-                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let msg = if wrong { format!("Wrong password for {name}. Try again:") } else { format!("{name} is password protected.") };
-                ui::prompt(
-                    &self.modal,
-                    &msg,
-                    true,
-                    Rc::new(move |pw| {
-                        if let Some(a) = w.upgrade() {
-                            a.open_path(&p, Some(pw));
-                        }
-                    }),
-                );
+            Err(OpenError::NeedsPassword | OpenError::BadPassword) => {
+                let name = file_name(&path);
+                let text = if password.is_some() { format!("Wrong password for {name}. Try again:") } else { format!("{name} is password protected.") };
+                self.ask = Some(Ask::Password(path));
+                self.open_modal("prompt", json!({"text": text, "hidden": true, "hint": "Password"}));
             }
-            Err(e) => self.toast.show(&format!("Could not open {}: {e}", home_short(&path))),
+            Err(e) => self.toast(format!("Could not open {}: {e}", home_short(&path))),
+        }
+    }
+
+    fn open_html(&mut self, path: &Path) {
+        self.save_position();
+        if !self.engine {
+            self.engine = true;
+            let import = if self.state.web_imported { None } else { web::import_script() };
+            let data = json!({"flags": web::FLAGS, "import": import.unwrap_or_default()});
+            self.first.push(UiEvent { name: "web-engine".into(), data: data.to_string() });
+        }
+        self.view.set_doc(None, None);
+        if self.find_open {
+            self.close_find();
+        }
+        let place = if self.cfg.app.restore_position { self.state.web_place(path).cloned() } else { None };
+        let zoom = place.as_ref().map_or(1.0, |p| p.zoom.clamp(0.25, 5.0));
+        let url = glib::filename_to_uri(path, None).map(|u| u.to_string()).unwrap_or_default();
+        self.kind = Kind::Html;
+        self.page = Page { path: path.to_path_buf(), url: url.clone(), zoom, loading: true, ..Page::default() };
+        self.forget_lists();
+        self.emit("web", json!({"cmd": "load", "url": url, "zoom": zoom, "y": place.map_or(0.0, |p| p.y)}));
+        self.opened(path);
+    }
+
+    /// Common to every kind of document that was just opened.
+    fn opened(&mut self, path: &Path) {
+        self.state.touch_recent(path);
+        self.state.save();
+        self.watch(path);
+        self.focus("view");
+        self.stale = true;
+        self.refresh_side();
+    }
+
+    fn watch(&mut self, path: &Path) {
+        self.seen = stamp(path);
+        self.emit("watch", json!({"path": path.to_string_lossy()}));
+    }
+
+    fn forget_lists(&mut self) {
+        self.outline = None;
+        self.closed.clear();
+        self.rows.clear();
+        self.section = None;
+        self.marks.clear();
+        self.marks_known = false;
+        self.marks_gen.fetch_add(1, Ordering::SeqCst);
+        self.thumb_gen += 1;
+    }
+
+    fn save_position(&mut self) {
+        if self.kind == Kind::Html {
+            let p = &self.page;
+            let place = WebPlace { y: p.y, zoom: p.zoom, progress: p.progress, at: 0 };
+            self.state.set_web_place(&p.path.clone(), place);
+        } else if let (Some(doc), Some(place)) = (self.view.doc(), self.view.place()) {
+            // A presentation's layout is not how the document is read.
+            let (opts, fit, zoom) = self.presenting.unwrap_or((self.view.opts(), self.view.fit(), self.view.zoom()));
+            let pos = Position {
+                page: place.page,
+                offset: place.y,
+                zoom: (fit == Fit::None).then_some(zoom),
+                fit: fit.name().into(),
+                dual: opts.dual,
+                continuous: opts.continuous,
+                rotation: self.view.rotation(),
+                pages: doc.n_pages(),
+                at: 0,
+            };
+            self.state.set_position(&doc.path, pos);
+        }
+        self.state.save();
+    }
+
+    /// The document's file, or something next to it, changed.
+    pub fn doc_file_changed(&mut self) {
+        let Some(path) = self.path() else { return };
+        let now = stamp(&path);
+        // None: being rewritten; the next event retries.
+        if now.is_none() || now == self.seen || now == self.view.own_save() {
+            return;
+        }
+        self.reload(false);
+    }
+
+    fn reload(&mut self, forced: bool) {
+        let Some(path) = self.path() else { return };
+        self.seen = stamp(&path);
+        self.stale = true;
+        if self.kind == Kind::Html {
+            self.emit("web", json!({"cmd": "reload"}));
+        } else if let Some(doc) = self.view.doc() {
+            match Doc::open(&path, doc.password.as_deref()) {
+                Ok(d) => {
+                    self.view.reload(d);
+                    self.forget_lists();
+                    self.refresh_side();
+                }
+                Err(e) if forced => return self.toast(format!("Could not reload: {e}")),
+                Err(_) => return,
+            }
+        }
+        if forced {
+            self.toast("Reloaded");
+        }
+    }
+
+    /// A link in the document to another file.
+    fn open_linked(&mut self, f: &str) {
+        let base = self.path().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+        let p = base.join(f);
+        if p.exists() {
+            crate::spawn_self(&p);
+        } else {
+            self.toast(format!("Not found: {}", home_short(&p)));
         }
     }
 
     // ---------------------------------------------------------------- web pages
 
-    fn is_web(&self) -> bool {
-        self.kind.get() == Kind::Html
-    }
-
-    fn web(&self) -> Option<Rc<web::Web>> {
-        self.web.borrow().clone()
-    }
-
-    /// The file on screen, PDF or HTML.
-    fn current_path(&self) -> Option<PathBuf> {
-        match self.kind.get() {
-            Kind::Html => self.web_path.borrow().clone(),
-            _ => self.view.doc().map(|d| d.path.clone()),
-        }
-    }
-
-    fn set_kind(self: &Rc<Self>, kind: Kind) {
-        if self.kind.replace(kind) != kind {
-            self.apply_kind();
-            self.queue_responsive();
-        }
-    }
-
-    /// Show the top-bar buttons that apply to what is on screen.
-    fn apply_kind(&self) {
-        let kind = self.kind.get();
-        for (id, b) in &self.buttons {
-            b.set_visible(applies(id, kind));
-        }
-        let html = kind == Kind::Html;
-        self.group("web").set_visible(html);
-        self.pagebox.set_visible(!html);
-        let focus: gtk::Widget = match self.web() {
-            Some(w) if html => w.widget.clone(),
-            _ => self.view.clone().upcast(),
-        };
-        self.modal.return_focus.replace(Some(focus));
-    }
-
-    fn set_zoom(&self, z: f64) {
-        match self.web() {
-            Some(w) => w.set_zoom(z),
-            None => self.view.set_zoom(z, None),
-        }
-        self.refresh();
-    }
-
-    /// Create the web view on first use. None when WebKitGTK is not installed.
-    fn ensure_web(self: &Rc<Self>) -> Option<Rc<web::Web>> {
-        if let Some(w) = self.web() {
-            return Some(w);
-        }
-        let w = Rc::new(web::Web::new()?);
-        self.stack.add_named(&w.widget, Some("web"));
-        let a = Rc::downgrade(self);
-        w.connect_changed(move || {
-            if let Some(a) = a.upgrade() {
-                a.on_web_change();
+    /// May the page go to this address? Only local pages load in docview. Web links open in
+    /// the browser, local PDFs in a docview window of their own.
+    pub fn web_allow(&mut self, url: &str, main_frame: bool) -> bool {
+        if !web::is_local(url) {
+            if main_frame {
+                crate::launch_uri(url);
+                self.toast("Opened in your browser");
             }
-        });
-        let a = Rc::downgrade(self);
-        w.connect_find(move |n| {
-            if let Some(a) = a.upgrade() {
-                a.web_matches.set(n.map(i64::from).unwrap_or(0));
-                a.refresh_find();
+            return false;
+        }
+        match web::path_of(url) {
+            Some(p) if main_frame && !web::is_html(&p) => {
+                if p.is_file() {
+                    crate::spawn_self(&p);
+                } else {
+                    self.toast(format!("Not found: {}", home_short(&p)));
+                }
+                false
             }
-        });
-        let a = Rc::downgrade(self);
-        w.connect_hover(move |link| {
-            if let Some(a) = a.upgrade() {
-                a.hover.replace(link);
-                a.refresh_status();
-            }
-        });
-        // A link to a local PDF opens in a docview window, like a PDF link to another file.
-        let a = Rc::downgrade(self);
-        w.connect_links(move |uri| {
-            let Some(a) = a.upgrade() else { return false };
-            let Some(p) = uri.starts_with("file:").then(|| gio::File::for_uri(uri).path()).flatten() else { return false };
-            if web::is_html(&p) || !p.is_file() {
-                return false;
-            }
-            a.on_view_change(Change::OpenFile(p.to_string_lossy().to_string()));
-            true
-        }, {
-            // Web links never load in docview: the browser opens them.
-            let a = Rc::downgrade(self);
-            move |uri: &str| {
-                if let Some(a) = a.upgrade() {
-                    crate::launch_uri(&a.window, uri);
-                    a.toast.show("Opened in your browser");
+            _ => true,
+        }
+    }
+
+    fn web_report(&mut self, what: &str, arg: &str) {
+        if self.kind != Kind::Html {
+            return;
+        }
+        let v: Value = serde_json::from_str(arg).unwrap_or_default();
+        let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        match what {
+            "state" => {
+                self.page.title = text("title").trim().to_string();
+                self.page.loading = v["loading"].as_bool().unwrap_or(false);
+                self.page.back = v["back"].as_bool().unwrap_or(false);
+                self.page.forward = v["forward"].as_bool().unwrap_or(false);
+                let url = text("url");
+                // Following a link to another local page: that is the document now.
+                if url != self.page.url && !url.is_empty() {
+                    self.page.url = url;
+                    if let Some(p) = web::path_of(&self.page.url)
+                        && p != self.page.path && p.is_file() {
+                            self.save_position();
+                            self.page.path = p.clone();
+                            (self.page.y, self.page.progress) = (0.0, 0.0);
+                            self.forget_lists();
+                            self.watch(&p);
+                        }
                 }
             }
-        });
-        // Ctrl + wheel zooms, as on a PDF.
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE);
-        scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let a = Rc::downgrade(self);
-        scroll.connect_scroll(move |c, _, dy| {
-            let Some(a) = a.upgrade() else { return glib::Propagation::Proceed };
-            if !c.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) || dy == 0.0 {
-                return glib::Propagation::Proceed;
+            "scroll" => {
+                self.page.y = v["y"].as_f64().unwrap_or(0.0);
+                self.page.progress = v["p"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
             }
-            a.run(if dy < 0.0 { "zoom-in" } else { "zoom-out" });
-            glib::Propagation::Stop
-        });
-        w.widget.add_controller(scroll);
-        w.set_night(self.config.borrow().view.night);
-        self.web.replace(Some(w.clone()));
-        Some(w)
-    }
-
-    /// Back to PDFs: destroy the web view, which ends its web process.
-    fn drop_web(&self) {
-        if let Some(w) = self.web.take() {
-            self.stack.remove(&w.widget);
-            self.web_path.replace(None);
-            self.hover.replace(None);
-        }
-    }
-
-    fn open_html(self: &Rc<Self>, path: &Path) {
-        let Some(w) = self.ensure_web() else {
-            self.toast.show("Web pages need WebKitGTK 6 (package webkitgtk-6.0 or libwebkitgtk-6.0-4)");
-            return;
-        };
-        self.save_position();
-        self.view.set_doc(None, None);
-        if self.findbar.is_visible() {
-            self.close_find();
-        }
-        self.web_path.replace(Some(path.to_path_buf()));
-        w.load_file(path);
-        {
-            let mut st = self.state.borrow_mut();
-            st.touch_recent(path);
-            st.save();
-        }
-        self.stack.set_visible_child_name("web");
-        self.set_kind(Kind::Html);
-        self.apply_kind();
-        self.watch_file(path);
-        w.widget.grab_focus();
-        self.refresh();
-    }
-
-    fn on_web_change(self: &Rc<Self>) {
-        let Some(w) = self.web() else { return };
-        // Following a link to another local page: watch that file instead.
-        if let Some(p) = w.path()
-            && self.web_path.borrow().as_ref() != Some(&p)
-            && p.is_file() {
-                self.web_path.replace(Some(p.clone()));
-                self.watch_file(&p);
+            "find" => {
+                self.page.matches = v["n"].as_u64();
+                self.page.active = v["i"].as_u64().unwrap_or(0);
             }
-        self.refresh();
-    }
-
-    fn refresh_web(&self) {
-        let Some(w) = self.web() else { return };
-        let path = self.web_path.borrow().clone();
-        let file = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
-        let name = w.title().or(file).unwrap_or_else(|| w.uri().unwrap_or_default());
-        self.filename.set_text(&name);
-        let tip = path.as_deref().map(home_short).or_else(|| w.uri());
-        self.filename.set_tooltip_text(tip.as_deref());
-        self.window.set_title(Some(&format!("{name} - docview")));
-        self.zoom_btn.set_label(&format!("{}%", (w.zoom() * 100.0).round()));
-        self.zoom_btn.set_sensitive(true);
-        for (id, b) in &self.buttons {
-            let on = match *id {
-                "night" => self.config.borrow().view.night,
-                "find" => self.findbar.reveals_child(),
-                _ => false,
-            };
-            if on { b.add_css_class("active") } else { b.remove_css_class("active") }
-            b.set_sensitive(match *id {
-                "back" => w.can_go_back(),
-                "forward" => w.can_go_forward(),
-                _ => true,
-            });
+            "headings" => {
+                let nodes = v.as_array().into_iter().flatten().enumerate().map(|(i, h)| Node {
+                    title: h["t"].as_str().unwrap_or_default().into(),
+                    depth: h["d"].as_u64().unwrap_or(0) as usize,
+                    page: String::new(),
+                    at: None,
+                    act: Act::Heading(i),
+                });
+                self.set_outline(nodes.collect());
+                if self.modal == Some("wait-outline") {
+                    self.modal = None;
+                    self.pick_outline();
+                }
+            }
+            "imported" => {
+                self.state.web_imported = true;
+                self.state.save();
+            }
+            "section" => self.section = self.row_of(v.as_u64().unwrap_or(0) as usize),
+            "printed" => self.emit("print", json!({"path": text("path"), "temporary": true, "title": self.page.title})),
+            "missing" => {
+                self.kind = Kind::Empty;
+                self.engine = false;
+                self.toast("HTML files need Qt WebEngine (package qt6-webengine)");
+                self.send_recents();
+            }
+            _ => {}
         }
-        self.refresh_status();
+        self.stale = true;
     }
 
     /// Commands for a web page. False: not handled here, so `run` does the usual thing
     /// (window, theme and app commands are the same for both kinds).
-    fn run_web(self: &Rc<Self>, id: &str) -> bool {
-        let Some(w) = self.web() else { return false };
+    fn run_web(&mut self, id: &str) -> bool {
+        let cmd = |a: &mut App, c: &str| a.emit("web", json!({"cmd": c}));
         match id {
-            "reload" => self.reload(true),
-            "open-external" => {
-                if let Some(uri) = w.uri() {
-                    crate::launch_uri(&self.window, &uri);
-                }
-            }
-            "print" => w.print(self.window.upcast_ref()),
-            "copy-path" => {
-                let text = self.web_path.borrow().as_ref().map(|p| p.to_string_lossy().to_string()).or_else(|| w.uri());
-                if let Some(t) = text {
-                    self.view.clipboard().set_text(&t);
-                    self.toast.show("Path copied");
-                }
+            "open-external" => crate::launch_uri(&self.page.url.clone()),
+            "print" => {
+                let file = std::env::temp_dir().join(format!("docview-print-{}.pdf", std::process::id()));
+                self.emit("web", json!({"cmd": "print", "path": file.to_string_lossy()}));
             }
             "properties" => {
-                let mut lines = Vec::new();
-                if let Some(t) = w.title() {
-                    lines.push(format!("Title:  {t}"));
+                let mut rows = Vec::new();
+                if !self.page.title.is_empty() {
+                    rows.push(("Title", self.page.title.clone()));
                 }
-                if let Some(p) = self.web_path.borrow().as_ref() {
-                    if let Ok(m) = std::fs::metadata(p) {
-                        lines.push(format!("File size:  {:.1} KB", m.len() as f64 / 1024.0));
-                    }
-                    lines.push(format!("Location:  {}", home_short(p)));
-                } else if let Some(u) = w.uri() {
-                    lines.push(format!("Address:  {u}"));
-                }
-                ui::ask(&self.modal, &lines.join("\n"), vec![("Close", true, Rc::new(|| {}))]);
+                rows.extend(self.file_rows(&self.page.path));
+                self.open_modal("info", json!({"title": "Properties", "rows": rows}));
             }
-            "back" => w.back(),
-            "forward" => w.forward(),
-            "zoom-in" | "zoom-out" => {
-                let z = w.zoom();
-                let next = if id == "zoom-in" {
-                    WEB_ZOOMS.iter().copied().find(|s| *s > z + 0.001).unwrap_or(5.0)
-                } else {
-                    WEB_ZOOMS.iter().rev().copied().find(|s| *s < z - 0.001).unwrap_or(0.3)
-                };
-                w.set_zoom(next);
+            "back" | "forward" | "copy" | "select-all" => cmd(self, id),
+            "zoom-in" | "zoom-out" | "zoom-reset" => {
+                let z = self.page.zoom;
+                self.set_zoom(match id {
+                    "zoom-in" => WEB_ZOOMS.iter().copied().find(|s| *s > z + 0.001).unwrap_or(5.0),
+                    "zoom-out" => WEB_ZOOMS.iter().rev().copied().find(|s| *s < z - 0.001).unwrap_or(0.3),
+                    _ => 1.0,
+                });
             }
-            "zoom-reset" => w.set_zoom(1.0),
-            "zoom-pick" => self.pick_zoom(),
-            "find" => self.open_find(),
-            "find-next" => {
-                if self.findbar.is_visible() { w.find_step(1) } else { self.open_find() }
+            "outline" => {
+                // The headings come from the page: ask, and open the list when they arrive.
+                self.modal = Some("wait-outline");
+                cmd(self, "headings");
             }
-            "find-prev" => w.find_step(-1),
-            "copy" => w.editing("Copy"),
-            "select-all" => w.editing("SelectAll"),
             id if !applies(id, Kind::Html) => {
                 let label = commands::get(id).map(|c| c.label.trim_end_matches('…')).unwrap_or(id);
-                self.toast.show(&format!("{label}: only for PDFs"));
+                self.toast(format!("{label}: only for PDFs"));
             }
             _ => return false,
         }
         true
     }
 
-    fn save_position(&self) {
-        let Some(doc) = self.view.doc() else { return };
-        let Some(place) = self.view.place() else { return };
-        let opts = self.view.opts();
-        let fit = self.view.fit();
-        let pos = Position {
-            page: place.page,
-            offset: place.y,
-            zoom: (fit == Fit::None).then(|| self.view.zoom()),
-            fit: fit.name().into(),
-            dual: opts.dual,
-            continuous: opts.continuous,
-            rotation: self.view.rotation(),
-            at: 0,
-        };
-        let mut st = self.state.borrow_mut();
-        st.set_position(&doc.path, pos);
-        st.save();
-    }
-
-    fn watch_file(self: &Rc<Self>, path: &Path) {
-        let dir = gio::File::for_path(path.parent().unwrap_or(Path::new("/")));
-        let Ok(m) = dir.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) else { return };
-        let w = Rc::downgrade(self);
-        let target = path.to_path_buf();
-        m.connect_changed(move |_, f, other, ev| {
-            let hit = |f: Option<&gio::File>| f.and_then(|f| f.path()).map(|p| p == target).unwrap_or(false);
-            if !(hit(Some(f)) || hit(other)) {
-                return;
-            }
-            if matches!(
-                ev,
-                gio::FileMonitorEvent::ChangesDoneHint
-                    | gio::FileMonitorEvent::Created
-                    | gio::FileMonitorEvent::MovedIn
-                    | gio::FileMonitorEvent::Renamed
-                    | gio::FileMonitorEvent::Changed
-            )
-                && let Some(a) = w.upgrade() {
-                    a.schedule_reload();
-                }
-        });
-        unsafe { m.set_data("docview-file", true) };
-        // One file watcher at a time; the theme watcher stays.
-        let mut ms = self.monitors.borrow_mut();
-        ms.retain(|m| unsafe { m.data::<bool>("docview-file").is_none() });
-        ms.push(m);
-    }
-
-    fn schedule_reload(self: &Rc<Self>) {
-        if let Some(t) = self.reload_timer.take() {
-            t.remove();
-        }
-        let w = Rc::downgrade(self);
-        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
-            if let Some(a) = w.upgrade() {
-                a.reload_timer.take();
-                a.reload(false);
-            }
-        });
-        self.reload_timer.replace(Some(id));
-    }
-
-    fn reload(&self, forced: bool) {
-        if let Some(w) = self.web() {
-            w.reload();
-            if forced {
-                self.toast.show("Reloaded");
-            }
-            return;
-        }
-        let Some(doc) = self.view.doc() else { return };
-        let meta = std::fs::metadata(&doc.path).ok();
-        let stamp = meta.as_ref().and_then(|m| Some((m.modified().ok()?, m.len())));
-        if !forced {
-            if stamp.is_none() {
-                return; // being rewritten; the next event retries
-            }
-            let own = self.view.own_save();
-            if own.is_some() && own == stamp {
-                return;
-            }
-        }
-        match Doc::open(&doc.path, doc.password.as_deref()) {
-            Ok(d) => {
-                self.view.reload(d);
-                if forced {
-                    self.toast.show("Reloaded");
-                }
-                self.refresh();
-            }
-            Err(e) => {
-                if forced {
-                    self.toast.show(&format!("Could not reload: {e}"));
-                }
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------- bars
-
-    fn on_view_change(self: &Rc<Self>, c: Change) {
-        match c {
-            Change::View | Change::Selection | Change::Annotations => self.refresh(),
-            Change::Find => self.refresh_find(),
-            Change::Hover(h) => {
-                self.hover.replace(h);
-                self.refresh_status();
-            }
-            Change::Message(m) => self.toast.show(&m),
-            Change::OpenFile(f) => {
-                let base = self.view.doc().and_then(|d| d.path.parent().map(Path::to_path_buf)).unwrap_or_default();
-                let p = if Path::new(&f).is_absolute() { PathBuf::from(&f) } else { base.join(&f) };
-                if p.exists() {
-                    crate::spawn_self(&p);
-                } else {
-                    self.toast.show(&format!("Not found: {}", home_short(&p)));
-                }
-            }
-        }
-    }
-
-    fn refresh(&self) {
-        if self.is_web() {
-            self.refresh_web();
-            return;
-        }
-        let doc = self.view.doc();
-        let has = doc.is_some();
-        match &doc {
-            Some(d) => {
-                let name = d.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                self.filename.set_text(&name);
-                self.filename.set_tooltip_text(Some(&home_short(&d.path)));
-                self.window.set_title(Some(&format!("{name} - docview")));
-            }
-            None => {
-                self.filename.set_text("");
-                self.window.set_title(Some("docview"));
-            }
-        }
-        let n = self.view.n_pages();
-        let cur = self.view.current_page();
-        if !self.page_entry.has_focus() && !self.page_entry.is_focus() && !self.page_entry_focused() {
-            let label = if has { self.view.page_label(cur).unwrap_or_default() } else { String::new() };
-            self.page_entry.set_text(&label);
-        }
-        self.page_total.set_text(&format!("/ {n}"));
-        self.pagebox.set_sensitive(has);
-        self.zoom_btn.set_label(&format!("{}%", (self.view.zoom() * 100.0).round()));
-        self.zoom_btn.set_sensitive(has);
-        let fit = self.view.fit();
-        let o = self.view.opts();
-        let active = |id: &str| match id {
-            "fit-width" => fit == Fit::Width,
-            "fit-page" => fit == Fit::Page,
-            "continuous" => o.continuous,
-            "dual" => o.dual,
-            "night" => self.config.borrow().view.night,
-            "find" => self.findbar.reveals_child(),
-            "focus" => self.focus_mode.get(),
-            _ => false,
-        };
-        for (id, b) in &self.buttons {
-            if has && active(id) { b.add_css_class("active") } else { b.remove_css_class("active") }
-        }
-        if let Some(b) = self.buttons.get("back") {
-            b.set_sensitive(self.view.can_go_back());
-        }
-        if let Some(b) = self.buttons.get("forward") {
-            b.set_sensitive(self.view.can_go_forward());
-        }
-        for id in ["zoom-in", "zoom-out", "fit-width", "fit-page", "continuous", "dual", "outline", "find", "highlight"] {
-            if let Some(b) = self.buttons.get(id) {
-                b.set_sensitive(has);
-            }
-        }
-        self.refresh_status();
-    }
-
-    fn page_entry_focused(&self) -> bool {
-        gtk::prelude::GtkWindowExt::focus(&self.window).map(|f| f.is_ancestor(&self.page_entry) || f == self.page_entry.clone().upcast::<gtk::Widget>()).unwrap_or(false)
-    }
-
-    fn refresh_status(&self) {
-        if let Some(w) = self.web() {
-            let left = self.hover.borrow().clone().unwrap_or_else(|| if w.is_loading() { "Loading…".into() } else { w.title().unwrap_or_default() });
-            self.status_left.set_text(&left);
-            let mut parts = vec![format!("{}%", (w.zoom() * 100.0).round())];
-            if self.config.borrow().view.night {
-                parts.push("night".into());
-            }
-            self.status_right.set_text(&parts.join(" · "));
-            return;
-        }
-        let Some(doc) = self.view.doc() else {
-            self.status_left.set_text("");
-            self.status_right.set_text("");
-            return;
-        };
-        let left = if let Some(h) = self.hover.borrow().clone() {
-            h
+    fn set_zoom(&mut self, z: f64) {
+        if self.kind == Kind::Html {
+            self.page.zoom = z.clamp(0.25, 5.0);
+            self.emit("web", json!({"cmd": "zoom", "zoom": self.page.zoom}));
         } else {
-            let mut f: Vec<String> = Vec::new();
-            if let Some(t) = &doc.title {
-                f.push(t.clone());
-            }
-            if self.view.has_selection() {
-                let n = self.view.selected_text().split_whitespace().count();
-                f.push(format!("{n} word{} selected", if n == 1 { "" } else { "s" }));
-            }
-            f.join(" · ")
-        };
-        self.status_left.set_text(&left);
-        let cur = self.view.current_page();
-        let n = doc.n_pages();
-        let label = &doc.pages.get(cur).map(|p| p.label.clone()).unwrap_or_default();
-        let page = if *label != (cur + 1).to_string() { format!("page {label} ({} of {n})", cur + 1) } else { format!("page {} of {n}", cur + 1) };
-        let mut parts = vec![page, format!("{}%", (self.view.zoom() * 100.0).round())];
-        let o = self.view.opts();
-        if o.dual {
-            parts.push("dual".into());
-        }
-        if !o.continuous {
-            parts.push("single".into());
-        }
-        if self.config.borrow().view.night {
-            parts.push("night".into());
-        }
-        self.status_right.set_text(&parts.join(" · "));
-    }
-
-    fn refresh_find(&self) {
-        if self.is_web() {
-            let n = self.web_matches.get();
-            let text = match n {
-                _ if self.find_entry.text().is_empty() => String::new(),
-                -1 => "Searching…".into(),
-                0 => "No matches".into(),
-                1 => "1 match".into(),
-                n if n >= 1000 => "1000+ matches".into(),
-                n => format!("{n} matches"),
-            };
-            self.find_count.set_text(&text);
-            return;
-        }
-        let (cur, total, running) = self.view.find_status();
-        let text = if self.find_entry.text().is_empty() {
-            String::new()
-        } else if total == 0 {
-            if running { "Searching…".into() } else { "No matches".into() }
-        } else {
-            let more = if running { "+" } else { "" };
-            match cur {
-                Some(c) => format!("{c} of {total}{more}"),
-                None => format!("{total}{more} matches"),
-            }
-        };
-        self.find_count.set_text(&text);
-    }
-
-    fn refresh_tooltips(&self) {
-        let km = self.keymap.borrow();
-        for (id, b) in &self.buttons {
-            let cmd = commands::get(id).unwrap();
-            let label = cmd.label.trim_end_matches('…');
-            let tip = match km.first_key(cmd) {
-                Some(k) => format!("{label} ({k})"),
-                None => label.to_string(),
-            };
-            b.set_tooltip_text(Some(&tip));
-        }
-        let z = commands::get("zoom-pick").unwrap();
-        self.zoom_btn.set_tooltip_text(Some(&format!("Zoom ({})", km.first_key(z).unwrap_or_default())));
-        let g = commands::get("goto-page").unwrap();
-        self.page_entry.set_tooltip_text(Some(&format!("Go to page ({})", km.first_key(g).unwrap_or_default())));
-    }
-
-    fn build_empty(self: &Rc<Self>) {
-        while let Some(c) = self.empty.first_child() {
-            self.empty.remove(&c);
-        }
-        let title = gtk::Label::new(Some("No document open"));
-        title.add_css_class("title");
-        let km = self.keymap.borrow();
-        let key = km.first_key(commands::get("open").unwrap()).unwrap_or_default();
-        let hint = gtk::Label::new(Some(&format!("Open a PDF or web page with {key}, or drop one here")));
-        hint.add_css_class("hint");
-        hint.set_wrap(true);
-        hint.set_justify(gtk::Justification::Center);
-        hint.set_margin_bottom(14);
-        self.empty.append(&title);
-        self.empty.append(&hint);
-        for p in self.state.borrow().recent_existing().into_iter().take(6) {
-            let b = gtk::Button::new();
-            b.add_css_class("recent");
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            let name = gtk::Label::new(Some(&p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
-            name.set_xalign(0.0);
-            name.set_hexpand(true);
-            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            name.set_max_width_chars(40);
-            let dir = gtk::Label::new(Some(&p.parent().map(home_short).unwrap_or_default()));
-            dir.add_css_class("path");
-            dir.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-            dir.set_max_width_chars(36);
-            row.append(&name);
-            row.append(&dir);
-            b.set_child(Some(&row));
-            let w = Rc::downgrade(self);
-            b.connect_clicked(move |_| {
-                if let Some(a) = w.upgrade() {
-                    a.open_path(&p, None);
-                }
-            });
-            self.empty.append(&b);
+            self.view.set_zoom(z, None);
         }
     }
 
     // ---------------------------------------------------------------- find
 
-    fn open_find(&self) {
-        self.findbar.set_reveal_child(true);
-        self.findbar.set_visible(true);
+    fn open_find(&mut self) {
+        self.find_open = true;
         if self.view.has_selection() {
             let t = self.view.selected_text();
-            if !t.is_empty() && t.len() < 200 && !t.contains('\n') {
-                self.find_entry.set_text(&t);
+            if t.len() < 200 && !t.contains('\n') {
+                self.find_text = t.clone();
+                self.emit("find-text", json!({"text": t}));
+                self.start_find();
             }
         }
-        self.find_entry.grab_focus();
-        self.find_entry.select_region(0, -1);
-        self.refresh();
+        self.focus("find");
     }
 
-    fn close_find(&self) {
-        self.findbar.set_reveal_child(false);
-        self.findbar.set_visible(false);
-        if let Some(w) = self.web() {
-            w.find_finish();
-            w.widget.grab_focus();
+    fn close_find(&mut self) {
+        self.find_open = false;
+        if self.kind == Kind::Html {
+            self.emit("web", json!({"cmd": "find", "text": ""}));
         } else {
             self.view.clear_find();
-            self.view.grab_focus();
         }
-        self.refresh();
+        self.focus("view");
     }
 
-    fn start_find(&self) {
-        if let Some(w) = self.web() {
-            self.web_matches.set(-1);
-            w.find(&self.find_entry.text(), self.find_case.is_active());
-            self.refresh_find();
+    fn start_find(&mut self) {
+        if self.kind == Kind::Html {
+            self.page.matches = None;
+            self.emit("web", json!({"cmd": "find", "text": self.find_text, "case": self.find_case}));
+        } else {
+            self.view.find(&self.find_text.clone(), self.find_case);
+        }
+    }
+
+    fn find_step(&mut self, dir: i32) {
+        if self.kind == Kind::Html {
+            self.emit("web", json!({"cmd": "find", "text": self.find_text, "case": self.find_case, "back": dir < 0}));
+        } else {
+            self.view.find_step(dir);
+        }
+    }
+
+    fn find_status(&self) -> String {
+        if !self.find_open || self.find_text.is_empty() {
+            return String::new();
+        }
+        let (cur, total, running) = match self.kind {
+            Kind::Html => (Some(self.page.active as usize).filter(|i| *i > 0), self.page.matches.unwrap_or(0) as usize, self.page.matches.is_none()),
+            _ => self.view.find_status(),
+        };
+        match (cur, total, running) {
+            (_, 0, true) => "Searching…".into(),
+            (_, 0, false) => "No matches".into(),
+            (Some(c), n, r) => format!("{c} of {n}{}", if r { "+" } else { "" }),
+            (None, 1, false) => "1 match".into(),
+            (None, n, r) => format!("{n}{} matches", if r { "+" } else { "" }),
+        }
+    }
+
+    // ---------------------------------------------------------------- sidebar
+
+    fn side_open(&self) -> bool {
+        self.state.sidebar && self.kind != Kind::Empty && !self.focus_mode
+    }
+
+    /// Fill the open sidebar tab.
+    fn refresh_side(&mut self) {
+        if !self.side_open() {
             return;
         }
-        self.view.find(&self.find_entry.text(), self.find_case.is_active());
-    }
-
-    fn find_step(&self, dir: i32) {
-        match self.web() {
-            Some(w) => w.find_step(dir),
-            None => self.view.find_step(dir),
-        }
-    }
-
-    // ---------------------------------------------------------------- commands
-
-    pub fn run(self: &Rc<Self>, id: &str) {
-        if crate::debug() {
-            eprintln!("run {id}");
-        }
-        if self.is_web() && self.run_web(id) {
-            self.refresh();
+        if self.kind == Kind::Html {
+            self.tab = "contents";
+            self.emit("web", json!({"cmd": "headings"}));
             return;
         }
-        let has = self.view.doc().is_some();
-        let v = &self.view;
-        match id {
-            "open" => self.choose_file(),
-            "open-recent" => self.pick_recent(),
-            "reload" => self.reload(true),
-            "print" if has => self.print(),
-            "copy-path" if has => {
-                if let Some(d) = v.doc() {
-                    v.clipboard().set_text(&d.path.to_string_lossy());
-                    self.toast.show("Path copied");
-                }
-            }
-            "properties" if has => self.properties(),
-            "close" => {
-                self.save_position();
-                self.window.close();
-            }
-            "goto-page" if has => {
-                self.page_entry.grab_focus();
-                self.page_entry.select_region(0, -1);
-            }
-            "outline" if has => self.pick_outline(),
-            "next-page" => v.next_page(1),
-            "prev-page" => v.next_page(-1),
-            "first-page" if has => v.go_to_page(0),
-            "last-page" if has => v.go_to_page(v.n_pages().saturating_sub(1)),
-            "back" => {
-                v.history_back();
-            }
-            "forward" => {
-                v.history_forward();
-            }
-            "scroll-down" => v.scroll_by(0.0, 48.0),
-            "scroll-up" => v.scroll_by(0.0, -48.0),
-            "scroll-left" => v.scroll_by(-48.0, 0.0),
-            "scroll-right" => v.scroll_by(48.0, 0.0),
-            "screen-down" => v.scroll_screens(1.0),
-            "screen-up" => v.scroll_screens(-1.0),
-            "zoom-in" => v.zoom_step(1),
-            "zoom-out" => v.zoom_step(-1),
-            "zoom-reset" => v.zoom_step(0),
-            "zoom-pick" if has => self.pick_zoom(),
-            "fit-width" => v.set_fit(if v.fit() == Fit::Width { Fit::None } else { Fit::Width }),
-            "fit-page" => v.set_fit(if v.fit() == Fit::Page { Fit::None } else { Fit::Page }),
-            "continuous" | "dual" | "cover" => {
-                let mut o = v.opts();
-                match id {
-                    "continuous" => o.continuous = !o.continuous,
-                    "dual" => o.dual = !o.dual,
-                    _ => o.cover = !o.cover,
-                }
-                v.set_opts(o);
-                {
-                    let mut c = self.config.borrow_mut();
-                    c.view.continuous = o.continuous;
-                    c.view.dual = o.dual;
-                    c.view.cover = o.cover;
-                }
-                self.save_config();
-            }
-            "night" => {
-                let on = !self.config.borrow().view.night;
-                self.config.borrow_mut().view.night = on;
-                self.save_config();
-                self.apply_view_colors();
-                self.refresh();
-            }
-            "rotate-right" if has => v.rotate(90),
-            "rotate-left" if has => v.rotate(-90),
-            "presentation" if has => self.toggle_presentation(),
-            "links" if has => self.pick_link(),
-            "focus" => {
-                let on = !self.focus_mode.get();
-                self.focus_mode.set(on);
-                self.apply_bars();
-            }
-            "topbar" => {
-                if self.focus_mode.get() {
-                    self.focus_mode.set(false);
-                    self.config.borrow_mut().app.topbar = true;
-                } else {
-                    let on = !self.config.borrow().app.topbar;
-                    self.config.borrow_mut().app.topbar = on;
-                }
-                self.save_config();
-                self.apply_bars();
-            }
-            "theme-mode" => {
-                let next = match self.config.borrow().app.mode.as_str() {
-                    "system" => "light",
-                    "light" => "dark",
-                    _ => "system",
-                };
-                self.config.borrow_mut().app.mode = next.into();
-                self.save_config();
-                self.apply_theme();
-                self.toast.show(&format!("Color mode: {next}"));
-            }
-            "fullscreen" => {
-                if self.window.is_fullscreen() { self.window.unfullscreen() } else { self.window.fullscreen() }
-            }
-            "find" if has => self.open_find(),
-            "find-next" if has => {
-                if !self.findbar.reveals_child() {
-                    self.open_find();
-                } else {
-                    v.find_step(1);
-                }
-            }
-            "find-prev" if has => v.find_step(-1),
-            "copy" => {
-                if v.copy() {
-                    self.toast.show("Copied");
-                }
-            }
-            "select-all" if has => v.select_page(),
-            "highlight" if has => {
-                if !v.highlight_selection() {
-                    self.toast.show("Select some text to highlight");
-                }
-            }
-            "unhighlight" if has => {
-                if !v.remove_highlight() {
-                    self.toast.show("No highlight here: click one or select over it first");
-                }
-            }
-            "highlight-color" => self.pick_highlight_color(),
-            "undo" => {
-                if !v.undo(false) {
-                    self.toast.show("Nothing to undo");
-                }
-            }
-            "redo" => {
-                if !v.undo(true) {
-                    self.toast.show("Nothing to redo");
-                }
-            }
-            "highlights" if has => self.pick_highlight(),
-            "escape" => {
-                if self.presenting.borrow().is_some() {
-                    self.toggle_presentation();
-                } else if self.findbar.reveals_child() {
-                    self.close_find();
-                } else if !v.clear_selection() && self.focus_mode.get() {
-                    self.run("focus");
-                } else if self.window.is_fullscreen() {
-                    self.window.unfullscreen();
-                }
-            }
-            "palette" => self.palette(),
-            "settings" => self.settings(),
-            "shortcuts" => self.shortcuts(),
-            _ => {}
+        self.load_outline();
+        // A document without a table of contents shows its pages instead.
+        if self.tab == "contents" && self.outline.as_ref().is_none_or(Vec::is_empty) {
+            self.tab = "pages";
         }
-        if id != "close" {
-            self.refresh();
+        self.send_outline();
+        if self.tab == "marks" {
+            self.load_marks();
         }
     }
 
-    fn choose_file(self: &Rc<Self>) {
-        let dialog = gtk::FileDialog::new();
-        dialog.set_title("Open document");
-        let docs = gtk::FileFilter::new();
-        docs.set_name(Some("Documents (PDF, HTML)"));
-        let pdf = gtk::FileFilter::new();
-        pdf.set_name(Some("PDF documents"));
-        let html = gtk::FileFilter::new();
-        html.set_name(Some("Web pages"));
-        for (f, mimes, exts) in [
-            (&pdf, &["application/pdf"][..], &["pdf"][..]),
-            (&html, &["text/html", "application/xhtml+xml"][..], &["html", "htm", "xhtml"][..]),
-        ] {
-            for m in mimes {
-                f.add_mime_type(m);
-                docs.add_mime_type(m);
+    fn load_outline(&mut self) {
+        let (None, Some(doc)) = (&self.outline, self.view.doc()) else { return };
+        let nodes = doc.outline().into_iter().map(|o| {
+            let (page, at) = match &o.target {
+                Some(Target::Page { page, y, .. }) => (doc.pages.get(*page).map(|p| p.label.clone()).unwrap_or_default(), Some((*page, y.unwrap_or(0.0)))),
+                _ => Default::default(),
+            };
+            let title = if o.title.trim().is_empty() { "(untitled)".into() } else { crate::pdf::one_line(&o.title) };
+            Node { title, depth: o.depth, page, at, act: o.target.map_or(Act::None, Act::Follow) }
+        });
+        self.set_outline(nodes.collect());
+    }
+
+    fn set_outline(&mut self, nodes: Vec<Node>) {
+        // Long outlines start folded to their first two levels.
+        let same = self.outline.as_ref().is_some_and(|o| o.len() == nodes.len() && o.iter().zip(&nodes).all(|(a, b)| a.title == b.title && a.depth == b.depth));
+        if !same {
+            let fold = if nodes.len() > 60 { 1 } else { usize::MAX };
+            self.closed = (0..nodes.len()).filter(|&i| nodes[i].depth >= fold && nodes.get(i + 1).is_some_and(|n| n.depth > nodes[i].depth)).collect();
+        }
+        self.outline = Some(nodes);
+        self.send_outline();
+    }
+
+    fn send_outline(&mut self) {
+        let Some(nodes) = &self.outline else { return };
+        self.rows.clear();
+        let mut hide_below: Option<usize> = None;
+        for (i, n) in nodes.iter().enumerate() {
+            if hide_below.is_some_and(|d| n.depth > d) {
+                continue;
             }
-            for e in exts {
-                f.add_suffix(e);
-                docs.add_suffix(e);
-            }
+            hide_below = self.closed.contains(&i).then_some(n.depth);
+            self.rows.push(i);
         }
-        let all = gtk::FileFilter::new();
-        all.set_name(Some("All files"));
-        all.add_pattern("*");
-        let filters = gio::ListStore::new::<gtk::FileFilter>();
-        for f in [&docs, &pdf, &html, &all] {
-            filters.append(f);
+        let rows: Value = self
+            .rows
+            .iter()
+            .map(|&i| {
+                let n = &nodes[i];
+                let kids = nodes.get(i + 1).is_some_and(|k| k.depth > n.depth);
+                json!({"t": n.title, "d": n.depth, "p": n.page, "kids": kids, "open": !self.closed.contains(&i)})
+            })
+            .collect();
+        self.emit("outline", rows);
+        self.stale = true;
+    }
+
+    /// The sidebar row that shows outline entry `i`: its own, or that of the folded entry it is in.
+    fn row_of(&self, i: usize) -> Option<usize> {
+        self.rows.partition_point(|&r| r <= i).checked_sub(1)
+    }
+
+    /// Which section is being read (web pages report theirs).
+    fn track_section(&mut self) {
+        if self.kind != Kind::Pdf || !self.side_open() || self.tab != "contents" {
+            return;
         }
-        dialog.set_filters(Some(&filters));
-        if let Some(dir) = self.current_path().and_then(|p| p.parent().map(Path::to_path_buf)) {
-            dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
-        }
-        let w = Rc::downgrade(self);
-        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |res| {
-            if let (Some(a), Ok(f)) = (w.upgrade(), res)
-                && let Some(p) = f.path() {
-                    a.open_path(&p, None);
+        let (Some(nodes), Some(p)) = (&self.outline, self.view.reading_point()) else { return };
+        let mut best: Option<(usize, (usize, f64))> = None;
+        for (i, n) in nodes.iter().enumerate() {
+            if let Some(at) = n.at
+                && at <= (p.page, p.y) && best.is_none_or(|b| at >= b.1) {
+                    best = Some((i, at));
                 }
+        }
+        self.section = best.and_then(|(i, _)| self.row_of(i));
+    }
+
+    /// Collect the document's highlights on a thread of their own (a long book takes a while).
+    fn load_marks(&mut self) {
+        let Some(doc) = self.view.doc() else { return };
+        if self.marks_known {
+            return self.send_marks();
+        }
+        let generation = self.marks_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let (path, password, tx, flag) = (doc.path.clone(), doc.password.clone(), self.tx.clone(), self.marks_gen.clone());
+        let _ = std::thread::Builder::new().name("marks".into()).spawn(move || {
+            let mut marks = Vec::new();
+            if let Ok(d) = crate::pdf::open_raw(&path, password.as_deref()) {
+                for i in 0..d.n_pages() {
+                    if flag.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    if let Some(p) = d.page(i) {
+                        marks.extend(crate::pdf::marks_with_text(&p).into_iter().map(|(r, t, c)| (i as usize, r, t, c)));
+                    }
+                }
+            }
+            marks.sort_by(|a, b| (a.0, a.1.y0).partial_cmp(&(b.0, b.1.y0)).unwrap_or(std::cmp::Ordering::Equal));
+            render::send(&tx, Msg::Marks { generation, marks });
         });
     }
 
-    fn pick_recent(self: &Rc<Self>) {
-        let cur = self.current_path();
-        let items: Vec<Item> = self
-            .state
-            .borrow()
+    fn mark_label(text: &str) -> String {
+        if text.is_empty() { "(no text)".into() } else { text.chars().take(160).collect() }
+    }
+
+    fn send_marks(&mut self) {
+        let rows: Value = self
+            .marks
+            .iter()
+            .map(|(p, _, t, c)| json!({"t": Self::mark_label(t), "p": self.view.page_label(*p), "c": style::hex([c.0, c.1, c.2])}))
+            .collect();
+        self.emit("marks", rows);
+        if self.modal == Some("wait-marks") {
+            self.modal = None;
+            self.pick_mark();
+        }
+    }
+
+    // ---------------------------------------------------------------- dialogs
+
+    fn open_modal(&mut self, kind: &'static str, mut data: Value) {
+        data["kind"] = kind.into();
+        self.modal = Some(kind);
+        self.stale = true;
+        self.emit("modal", data);
+    }
+
+    fn close_modal(&mut self) {
+        self.modal = None;
+        self.picker = None;
+        self.ask = None;
+        self.stale = true;
+        self.emit("modal", json!({"kind": ""}));
+        self.focus("view");
+    }
+
+    fn open_picker(&mut self, items: Vec<Item>, placeholder: &str, limit: usize) {
+        let p = Picker::new(items, limit);
+        self.open_modal("picker", json!({"hint": placeholder, "items": p.json()}));
+        self.picker = Some(p);
+    }
+
+    fn act(&mut self, act: Act) {
+        match act {
+            Act::Run(id) => self.run(id, ""),
+            Act::Open(p) => self.open_path(&p, None),
+            Act::Follow(t) => self.view.follow(t),
+            Act::Heading(i) => self.emit("web", json!({"cmd": "go", "i": i})),
+            Act::Fit(f) => self.view.set_fit(f),
+            Act::Zoom(z) => self.set_zoom(z),
+            Act::Mark(page, r) => self.view.reveal_rect(page, r),
+            Act::Color(slot) => self.set_highlight_color(&slot),
+            Act::None => {}
+        }
+    }
+
+    /// (recent file, "Page 26 of 80") for files that still exist, without the open one.
+    fn recents(&self) -> Vec<(PathBuf, String)> {
+        let cur = self.path();
+        self.state
             .recent_existing()
             .into_iter()
             .filter(|p| Some(p) != cur.as_ref())
             .map(|p| {
-                let w = Rc::downgrade(self);
-                let label = home_short(&p);
-                Item::new(label, None, move || {
-                    if let Some(a) = w.upgrade() {
-                        a.open_path(&p, None);
-                    }
-                })
+                let place = match (self.state.position(&p), self.state.web_place(&p)) {
+                    (Some(x), _) if x.pages > 1 => format!("Page {} of {}", x.page + 1, x.pages),
+                    (Some(x), _) if x.page > 0 => format!("Page {}", x.page + 1),
+                    (_, Some(w)) if w.progress >= 0.01 => format!("{} read", percent(w.progress)),
+                    _ => String::new(),
+                };
+                (p, place)
+            })
+            .collect()
+    }
+
+    fn send_recents(&mut self) {
+        let rows: Value = self
+            .recents()
+            .into_iter()
+            .take(12)
+            .map(|(p, place)| {
+                json!({"path": p.to_string_lossy(), "name": file_name(&p), "dir": p.parent().map(home_short), "place": place, "html": web::is_html(&p)})
+            })
+            .collect();
+        self.emit("recents", rows);
+    }
+
+    fn pick_recent(&mut self) {
+        let icon = |p: &Path| if web::is_html(p) { "web" } else { "file" };
+        let items: Vec<Item> = self.recents().into_iter().map(|(p, place)| Item::new(home_short(&p), Act::Open(p.clone())).icon(icon(&p)).hint(place)).collect();
+        if items.is_empty() {
+            return self.toast("No recent documents");
+        }
+        self.open_picker(items, "Open recent…", 60);
+    }
+
+    fn pick_outline(&mut self) {
+        let items: Vec<Item> = self
+            .outline
+            .iter()
+            .flatten()
+            .map(|n| Item::new(n.title.clone(), n.act.clone()).hint(n.page.clone()).depth(n.depth))
+            .collect();
+        if items.is_empty() {
+            return self.toast("This document has no sections");
+        }
+        self.open_picker(items, "Go to section…", 400);
+    }
+
+    fn pick_mark(&mut self) {
+        let items: Vec<Item> = self
+            .marks
+            .iter()
+            .map(|(p, r, t, c)| Item::new(Self::mark_label(t), Act::Mark(*p, *r)).hint(self.view.page_label(*p)).color(style::hex([c.0, c.1, c.2])))
+            .collect();
+        if items.is_empty() {
+            return self.toast("No highlights in this document");
+        }
+        self.open_picker(items, "Go to highlight…", 500);
+    }
+
+    fn pick_link(&mut self) {
+        let items: Vec<Item> = self
+            .view
+            .visible_links()
+            .into_iter()
+            .map(|(link, text)| {
+                let to = match &link.target {
+                    Target::Uri(u) => u.clone(),
+                    Target::File(f) => f.clone(),
+                    Target::Page { page, .. } => format!("page {}", self.view.page_label(*page)),
+                };
+                let act = Act::Follow(link.target);
+                if text.is_empty() { Item::new(to, act) } else { Item::new(text, act).hint(to) }
             })
             .collect();
         if items.is_empty() {
-            self.toast.show("No recent documents");
-            return;
+            return self.toast("No links on this page");
         }
-        ui::open_picker(&self.modal, items, "Open recent…", None, 60);
+        self.open_picker(items, "Follow a link…", 200);
     }
 
-    fn pick_outline(self: &Rc<Self>) {
-        let Some(doc) = self.view.doc() else { return };
-        let outline = doc.outline();
-        if outline.is_empty() {
-            self.toast.show("This document has no outline");
-            return;
-        }
-        let items: Vec<Item> = outline
-            .into_iter()
-            .map(|o| {
-                let hint = match &o.target {
-                    Some(Target::Page { page, .. }) => doc.pages.get(*page).map(|p| p.label.clone()),
-                    _ => None,
-                };
-                let w = Rc::downgrade(self);
-                let label = format!("{}{}", "\u{2003}".repeat(o.depth), if o.title.is_empty() { "(untitled)" } else { &o.title });
-                let t = o.target.clone();
-                Item::new(label, hint, move || {
-                    if let (Some(a), Some(t)) = (w.upgrade(), t.clone()) {
-                        a.view.go_to_target(t);
-                        a.refresh();
-                    }
-                })
-            })
-            .collect();
-        ui::open_picker(&self.modal, items, "Go to section…", None, 400);
-    }
-
-    /// Fullscreen, no bars, one page at a time fitted to the screen. Again (or Escape) restores.
-    fn toggle_presentation(self: &Rc<Self>) {
-        let saved = self.presenting.take();
-        match saved {
-            Some((opts, fit, zoom)) => {
-                self.window.unfullscreen();
-                if self.focus_mode.get() {
-                    self.run("focus");
-                }
-                self.view.set_opts(opts);
-                if fit == Fit::None {
-                    self.view.set_zoom(zoom, None);
-                } else {
-                    self.view.set_fit(fit);
-                }
-            }
-            None => {
-                self.presenting.replace(Some((self.view.opts(), self.view.fit(), self.view.zoom())));
-                self.window.fullscreen();
-                if !self.focus_mode.get() {
-                    self.run("focus");
-                }
-                let mut o = self.view.opts();
-                o.continuous = false;
-                o.dual = false;
-                self.view.set_opts(o);
-                self.view.set_fit(Fit::Page);
-                self.toast.show("Presentation: Space / arrows to move, Esc to leave");
-            }
-        }
-        self.refresh();
-    }
-
-    fn pick_link(self: &Rc<Self>) {
-        let links = self.view.visible_links();
-        if links.is_empty() {
-            self.toast.show("No links on this page");
-            return;
-        }
-        let doc = self.view.doc().unwrap();
-        let items = links
-            .into_iter()
-            .map(|(_, link, text)| {
-                let target_desc = match &link.target {
-                    Target::Uri(u) => u.clone(),
-                    Target::File(f) => f.clone(),
-                    Target::Page { page, .. } => format!("page {}", doc.pages.get(*page).map(|p| p.label.clone()).unwrap_or_default()),
-                };
-                let (label, hint) = if text.is_empty() { (target_desc, None) } else { (text, Some(target_desc)) };
-                let w = Rc::downgrade(self);
-                let t = link.target.clone();
-                Item::new(label, hint, move || {
-                    if let Some(a) = w.upgrade() {
-                        a.view.go_to_target(t.clone());
-                        a.refresh();
-                    }
-                })
-            })
-            .collect();
-        ui::open_picker(&self.modal, items, "Follow a link…", None, 200);
-    }
-
-    fn pick_zoom(self: &Rc<Self>) {
+    fn pick_zoom(&mut self) {
         let mut items = Vec::new();
-        let fits: &[(&str, Fit)] = if self.is_web() { &[] } else { &[("Fit width", Fit::Width), ("Fit page", Fit::Page)] };
-        for &(label, fit) in fits {
-            let w = Rc::downgrade(self);
-            items.push(Item::new(label, None, move || {
-                if let Some(a) = w.upgrade() {
-                    a.view.set_fit(fit);
-                    a.refresh();
-                }
-            }));
+        if self.kind == Kind::Pdf {
+            items.push(Item::new("Fit width", Act::Fit(Fit::Width)).icon("fit-width"));
+            items.push(Item::new("Fit page", Act::Fit(Fit::Page)).icon("fit-page"));
         }
-        for z in [50, 75, 100, 125, 150, 200, 300, 400] {
-            let w = Rc::downgrade(self);
-            items.push(Item::new(format!("{z}%"), None, move || {
-                if let Some(a) = w.upgrade() {
-                    a.set_zoom(z as f64 / 100.0);
-                }
-            }));
+        items.extend([50, 75, 100, 125, 150, 200, 300, 400].map(|z| Item::new(format!("{z}%"), Act::Zoom(z as f64 / 100.0))));
+        self.open_picker(items, "Zoom (type a percentage)…", 60);
+        if let Some(p) = &mut self.picker {
+            p.free_zoom = true;
         }
-        let w = Rc::downgrade(self);
-        let free: Rc<dyn Fn(&str) -> bool> = Rc::new(move |t: &str| {
-            let Some(a) = w.upgrade() else { return false };
-            match t.trim().trim_end_matches('%').trim().parse::<f64>() {
-                Ok(z) if z > 0.0 => {
-                    a.set_zoom(z / 100.0);
-                    true
-                }
-                _ => false,
-            }
-        });
-        ui::open_picker(&self.modal, items, "Zoom (type a percentage)…", Some(free), 60);
     }
 
-    fn pick_highlight_color(self: &Rc<Self>) {
-        let current = self.config.borrow().app.highlight.clone();
-        let pal = self.palette.borrow().clone();
-        let items = HL_COLORS
-            .iter()
-            .map(|slot| {
-                let w = Rc::downgrade(self);
-                let rgb = pal.resolve(slot).unwrap_or(pal.c[3]);
-                let label = format!("{}  {}", style::color_name(rgb), style::hex(rgb));
-                let slot = slot.to_string();
-                let hint = (slot == current).then(|| "current".to_string());
-                Item::new(label, hint, move || {
-                    if let Some(a) = w.upgrade() {
-                        a.set_highlight_color(&slot);
-                    }
-                })
+    fn pick_color(&mut self) {
+        let items = self
+            .swatches()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                let text = |k: &str| s[k].as_str().unwrap_or_default().to_string();
+                Item::new(text("name"), Act::Color(text("slot"))).color(text("hex")).hint(if s["current"] == true { "current" } else { "" })
             })
             .collect();
-        ui::open_picker(&self.modal, items, "Highlight color…", None, 60);
+        self.open_picker(items, "Highlight color…", 60);
     }
 
-    fn set_highlight_color(&self, slot: &str) {
-        self.config.borrow_mut().app.highlight = slot.to_string();
+    fn set_highlight_color(&mut self, slot: &str) {
+        self.cfg.app.highlight = slot.to_string();
         self.save_config();
-        self.apply_view_colors();
+        self.send_theme();
     }
 
-    /// Name of the configured highlight color, from the color itself ("Orange").
-    fn highlight_name(&self) -> String {
-        let cur = self.config.borrow().app.highlight.clone();
-        let pal = self.palette.borrow();
-        style::color_name(pal.resolve(&cur).unwrap_or(pal.c[3])).to_string()
-    }
-
-    /// A row of round color swatches; `on_pick` runs after the color is saved.
-    fn color_swatches(self: &Rc<Self>, on_pick: Rc<dyn Fn(&Rc<App>)>) -> gtk::Box {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        row.add_css_class("swatches");
-        row.set_valign(gtk::Align::Center);
-        let pal = self.palette.borrow().clone();
-        let current = self.config.borrow().app.highlight.clone();
-        let mut all = Vec::new();
-        let mut slots: Vec<&'static str> = Vec::new();
-        let mut seen: Vec<style::Rgb> = Vec::new();
-        for slot in HL_COLORS {
-            let rgb = pal.resolve(slot).unwrap_or(pal.c[3]);
-            // The accent often equals one of the palette colors; show each color once.
-            if seen.contains(&rgb) && *slot != current {
-                continue;
-            }
-            seen.push(rgb);
-            slots.push(slot);
-            let name = format!("{}  {}", style::color_name(rgb), style::hex(rgb));
-            let dot = gtk::DrawingArea::new();
-            dot.set_content_width(16);
-            dot.set_content_height(16);
-            dot.set_draw_func(move |_, cr, w, h| {
-                let r = (w.min(h) as f64) / 2.0;
-                cr.arc(w as f64 / 2.0, h as f64 / 2.0, r, 0.0, std::f64::consts::TAU);
-                cr.set_source_rgb(rgb[0] as f64 / 255.0, rgb[1] as f64 / 255.0, rgb[2] as f64 / 255.0);
-                let _ = cr.fill();
-            });
-            let b = gtk::Button::new();
-            b.add_css_class("swatch");
-            b.set_child(Some(&dot));
-            b.set_tooltip_text(Some(&name));
-            b.set_valign(gtk::Align::Center);
-            b.set_focus_on_click(false);
-            if *slot == current {
-                b.add_css_class("active");
-            }
-            row.append(&b);
-            all.push(b);
-        }
-        for (i, b) in all.iter().enumerate() {
-            let w = Rc::downgrade(self);
-            let (others, on_pick, slot) = (all.clone(), on_pick.clone(), slots[i]);
-            b.connect_clicked(move |_| {
-                let Some(a) = w.upgrade() else { return };
-                for (j, o) in others.iter().enumerate() {
-                    if i == j { o.add_css_class("active") } else { o.remove_css_class("active") }
-                }
-                a.set_highlight_color(slot);
-                on_pick(&a);
-            });
-        }
-        row
-    }
-
-    /// Color menu under the highlight button. Picking a color also highlights the selection.
-    fn highlight_menu(self: &Rc<Self>, anchor: &gtk::Widget) {
-        let pop = gtk::Popover::new();
-        pop.add_css_class("hl-menu");
-        pop.set_has_arrow(false);
-        pop.set_position(gtk::PositionType::Bottom);
-        pop.set_parent(anchor);
-        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        let title = gtk::Label::new(Some("Highlight color"));
-        title.add_css_class("menu-title");
-        title.set_xalign(0.0);
-        box_.append(&title);
-        let p = pop.clone();
-        box_.append(&self.color_swatches(Rc::new(move |a| {
-            p.popdown();
-            // Apply to the current selection (or search match) right away, quietly if none.
-            if a.view.doc().is_some() {
-                a.view.highlight_selection();
-            }
-        })));
-        pop.set_child(Some(&box_));
-        pop.connect_closed(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
-        });
-        pop.popup();
-    }
-
-    fn pick_highlight(self: &Rc<Self>) {
-        let all = self.view.all_highlights();
-        if all.is_empty() {
-            self.toast.show("No highlights in this document");
-            return;
-        }
-        let doc = self.view.doc().unwrap();
-        let items = all
-            .into_iter()
-            .map(|(page, rect, text)| {
-                let w = Rc::downgrade(self);
-                let label = if text.is_empty() { "(highlight)".to_string() } else { text.chars().take(120).collect() };
-                Item::new(label, doc.pages.get(page).map(|p| p.label.clone()), move || {
-                    if let Some(a) = w.upgrade() {
-                        a.view.reveal_rect(page, rect);
-                        a.refresh();
-                    }
-                })
-            })
+    fn palette(&mut self) {
+        let mut items: Vec<Item> = COMMANDS
+            .iter()
+            .filter(|c| !c.hidden && c.id != "palette" && applies(c.id, self.kind))
+            .map(|c| Item::new(c.label, Act::Run(c.id)).icon(c.icon.unwrap_or("")).hint(self.keymap.first_key(c).map(|k| keymap::pretty(&k)).unwrap_or_default()))
             .collect();
-        ui::open_picker(&self.modal, items, "Go to highlight…", None, 500);
+        items.extend(self.recents().into_iter().take(10).map(|(p, _)| Item::new(format!("Recent: {}", home_short(&p)), Act::Open(p)).icon("recent")));
+        self.open_picker(items, "Type a command…", 80);
     }
 
-    fn palette(self: &Rc<Self>) {
-        let km = self.keymap.borrow();
-        let mut items = Vec::new();
-        let kind = self.kind.get();
-        for c in COMMANDS.iter().filter(|c| !c.hidden && applies(c.id, kind)) {
-            let w = Rc::downgrade(self);
-            let id = c.id;
-            items.push(Item::command(c.label, km.first_key(c), move || {
-                if let Some(a) = w.upgrade() {
-                    a.run(id);
-                }
-            }));
+    fn menu(&mut self) {
+        let mut rows = Vec::new();
+        for section in commands::MENU {
+            let mut gap = !rows.is_empty();
+            for c in section.iter().filter(|id| applies(id, self.kind)).filter_map(|id| commands::get(id)) {
+                let on = match c.id {
+                    "continuous" => self.view.opts().continuous,
+                    "cover" => self.view.opts().cover,
+                    _ => false,
+                };
+                let label = c.label.strip_prefix("Toggle ").unwrap_or(c.label);
+                let mut label = label.to_string();
+                label[..1].make_ascii_uppercase();
+                let key = self.keymap.first_key(c).map(|k| keymap::pretty(&k)).unwrap_or_default();
+                rows.push(json!({"id": c.id, "label": label, "key": key, "icon": c.icon.unwrap_or(""), "on": on, "gap": std::mem::take(&mut gap)}));
+            }
         }
-        let cur = self.current_path();
-        for p in self.state.borrow().recent_existing().into_iter().filter(|p| Some(p) != cur.as_ref()).take(10) {
-            let w = Rc::downgrade(self);
-            items.push(Item::new(format!("Recent: {}", home_short(&p)), None, move || {
-                if let Some(a) = w.upgrade() {
-                    a.open_path(&p, None);
-                }
-            }));
-        }
-        drop(km);
-        ui::open_picker(&self.modal, items, "Type a command…", None, 80);
+        self.open_modal("menu", json!({"rows": rows}));
     }
 
-    fn shortcuts(self: &Rc<Self>) {
-        let km = self.keymap.borrow();
-        let mut sections: Vec<(&'static str, Vec<(String, String)>)> = Vec::new();
+    fn shortcuts(&mut self) {
+        let mut sections: Vec<(&str, Vec<(String, String)>)> = Vec::new();
         for c in COMMANDS {
-            let keys = km.keys_for(c);
+            let keys = self.keymap.keys_for(c);
             if keys.is_empty() {
                 continue;
             }
-            let row = (c.label.trim_end_matches('…').to_string(), keys.join(" or "));
+            let row = (c.label.trim_end_matches('…').to_string(), keys.iter().map(|k| keymap::pretty(k)).collect::<Vec<_>>().join("  "));
             match sections.iter_mut().find(|s| s.0 == c.group) {
                 Some(s) => s.1.push(row),
                 None => sections.push((c.group, vec![row])),
             }
         }
-        let mouse = vec![
-            ("Select text".to_string(), "Drag".to_string()),
-            ("Select word / line".to_string(), "Double-click or Triple-click".to_string()),
-            ("Extend selection".to_string(), "Shift+Click".to_string()),
-            ("Zoom".to_string(), "Ctrl+Wheel or Pinch".to_string()),
-            ("Pan".to_string(), "Middle-drag".to_string()),
-            ("Follow a link".to_string(), "Click".to_string()),
+        let mouse = [
+            ("Select text", "Drag"),
+            ("Select word / line", "Double / triple click"),
+            ("Extend selection", "Shift+Click"),
+            ("Change a highlight", "Click it"),
+            ("Zoom", "Ctrl+Wheel or pinch"),
+            ("Pan", "Middle-drag"),
         ];
-        sections.push(("Mouse", mouse));
-        let note = format!(
-            "Change any binding in {} under [keys], e.g. highlight = \"Ctrl+H\". Several keys: \"H, Ctrl+H\".",
-            config::path().map(|p| home_short(&p)).unwrap_or_default()
-        );
-        // Leave room for the panel's top offset, title and note.
-        let max_h = (self.window.height() as f64 * 0.88) as i32 - 150;
-        let panel = ui::shortcuts_panel(sections, &note, max_h, self.window.width() - 32);
-        drop(km);
-        self.modal.open(&panel, None);
-        panel.grab_focus();
+        sections.push(("Mouse", mouse.map(|(a, b)| (a.to_string(), b.to_string())).to_vec()));
+        let note = format!("Change any of these in {} under [keys], e.g. highlight = \"Ctrl+H\"", config::path().map(|p| home_short(&p)).unwrap_or_default());
+        self.open_modal("shortcuts", json!({"sections": sections, "note": note}));
     }
 
-    fn settings(self: &Rc<Self>) {
-        let panel = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        panel.add_css_class("settings");
-        panel.set_size_request(500, -1);
-        let title = gtk::Label::new(Some("SETTINGS"));
-        title.add_css_class("heading");
-        title.set_xalign(0.0);
-        panel.append(&title);
-        let c = self.config.borrow().clone();
-        // Each row highlights as a whole while hovered or while focus is inside it.
-        let new_row = |label: &str| {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-            row.add_css_class("setting");
-            let l = gtk::Label::new(Some(label));
-            l.set_xalign(0.0);
-            l.set_hexpand(true);
-            row.append(&l);
-            row
-        };
-        let switch_row = |label: &str, on: bool, f: Box<dyn Fn(&Rc<App>, bool)>| {
-            let row = new_row(label);
-            let s = gtk::Switch::new();
-            s.set_active(on);
-            s.set_valign(gtk::Align::Center);
-            let w = Rc::downgrade(self);
-            s.connect_state_set(move |_, v| {
-                if let Some(a) = w.upgrade() {
-                    f(&a, v);
-                    a.save_config();
-                    a.refresh();
-                }
-                glib::Propagation::Proceed
-            });
-            // A click anywhere on the row flips the switch.
-            let click = gtk::GestureClick::new();
-            let sw = s.clone();
-            click.connect_released(move |g, _, x, y| {
-                let Some(row) = g.widget() else { return };
-                let on_switch = row.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|p| p == sw || p.is_ancestor(&sw));
-                if !on_switch {
-                    sw.set_active(!sw.is_active());
-                    sw.grab_focus();
-                }
-            });
-            row.add_controller(click);
-            row.append(&s);
-            row
-        };
-        // Segmented choice: one toggle per option, Left / Right moves between them.
-        let choice_row = |label: &str, opts: &[&str], active: usize, f: Rc<dyn Fn(&Rc<App>, usize)>| {
-            let row = new_row(label);
-            let seg = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            seg.add_css_class("segmented");
-            seg.set_valign(gtk::Align::Center);
-            let mut first: Option<gtk::ToggleButton> = None;
-            for (i, o) in opts.iter().enumerate() {
-                let t = gtk::ToggleButton::with_label(o);
-                t.add_css_class("seg");
-                t.set_focus_on_click(false);
-                if let Some(g) = &first {
-                    t.set_group(Some(g));
-                } else {
-                    first = Some(t.clone());
-                }
-                t.set_active(i == active);
-                let (w, f) = (Rc::downgrade(self), f.clone());
-                t.connect_toggled(move |t| {
-                    if let (true, Some(a)) = (t.is_active(), w.upgrade()) {
-                        f(&a, i);
-                    }
-                });
-                seg.append(&t);
+    fn settings_data(&self) -> Value {
+        let c = &self.cfg;
+        json!({
+            "continuous": c.view.continuous, "dual": c.view.dual, "cover": c.view.cover, "night": c.view.night,
+            "topbar": c.app.topbar, "restore": c.app.restore_position, "mode": c.app.mode, "fit": c.view.fit,
+            "note": format!("More options in {}", config::path().map(|p| home_short(&p)).unwrap_or_default()),
+        })
+    }
+
+    /// One change from the settings box: "night=true", "mode=light".
+    fn set(&mut self, arg: &str) {
+        let Some((key, value)) = arg.split_once('=') else { return };
+        let on = value == "true";
+        match key {
+            "continuous" => self.cfg.view.continuous = on,
+            "dual" => self.cfg.view.dual = on,
+            "cover" => self.cfg.view.cover = on,
+            "night" => self.cfg.view.night = on,
+            "topbar" => self.cfg.app.topbar = on,
+            "restore" => self.cfg.app.restore_position = on,
+            "mode" => self.cfg.app.mode = value.into(),
+            "fit" => (self.cfg.view.fit, self.cfg.view.zoom) = (value.into(), 1.0),
+            "highlight" => self.cfg.app.highlight = value.into(),
+            _ => return,
+        }
+        match key {
+            "continuous" | "dual" | "cover" => {
+                let c = &self.cfg.view;
+                self.view.set_opts(Opts { continuous: c.continuous, dual: c.dual, cover: c.cover });
             }
-            row.append(&seg);
-            row
-        };
-        let set_opts = |a: &Rc<App>| {
-            let c = a.config.borrow().view.clone();
-            a.view.set_opts(Opts { continuous: c.continuous, dual: c.dual, cover: c.cover });
-        };
-        panel.append(&switch_row("Continuous scrolling", c.view.continuous, Box::new(move |a, v| {
-            a.config.borrow_mut().view.continuous = v;
-            set_opts(a);
-        })));
-        panel.append(&switch_row("Dual pages", c.view.dual, Box::new(move |a, v| {
-            a.config.borrow_mut().view.dual = v;
-            set_opts(a);
-        })));
-        panel.append(&switch_row("Cover page on its own", c.view.cover, Box::new(move |a, v| {
-            a.config.borrow_mut().view.cover = v;
-            set_opts(a);
-        })));
-        panel.append(&switch_row("Night mode", c.view.night, Box::new(|a, v| {
-            a.config.borrow_mut().view.night = v;
-            a.apply_view_colors();
-        })));
-        panel.append(&switch_row("Show the top bar", c.app.topbar, Box::new(|a, v| {
-            a.config.borrow_mut().app.topbar = v;
-            a.apply_bars();
-        })));
-        panel.append(&switch_row("Reopen where I left off", c.app.restore_position, Box::new(|a, v| {
-            a.config.borrow_mut().app.restore_position = v;
-        })));
-        let modes = ["system", "light", "dark"];
-        let mode_row = choice_row(
-            "Colors",
-            &["System", "Light", "Dark"],
-            modes.iter().position(|m| *m == c.app.mode).unwrap_or(0),
-            Rc::new(move |a, i| {
-                a.config.borrow_mut().app.mode = modes[i].into();
-                a.save_config();
-                a.apply_theme();
-            }),
-        );
-        mode_row.set_tooltip_text(Some("System follows pywal, or your desktop's light / dark setting"));
-        panel.append(&mode_row);
-        panel.append(&choice_row(
-            "New documents open at",
-            &["Fit width", "Fit page", "100%"],
-            match c.view.fit.as_str() { "width" => 0, "page" => 1, _ => 2 },
-            Rc::new(|a, i| {
-                let mut c = a.config.borrow_mut();
-                c.view.fit = ["width", "page", "none"][i].into();
-                c.view.zoom = 1.0;
-                drop(c);
-                a.save_config();
-            }),
-        ));
-        // Highlight color: the actual colors, with the chosen one's name.
-        let row = new_row("Highlight color");
-        let name = gtk::Label::new(Some(&self.highlight_name()));
-        name.add_css_class("value");
-        row.append(&name);
-        let n = name.clone();
-        row.append(&self.color_swatches(Rc::new(move |a| n.set_text(&a.highlight_name()))));
-        panel.append(&row);
-        let note = gtk::Label::new(Some(&format!(
-            "More options in {}",
-            config::path().map(|p| home_short(&p)).unwrap_or_default()
-        )));
-        note.add_css_class("settings-note");
-        note.set_xalign(0.0);
-        note.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        panel.append(&note);
-        self.modal.open(&panel, None);
-        panel.child_focus(gtk::DirectionType::TabForward);
+            "night" => self.apply_view_colors(),
+            "mode" => self.apply_theme(),
+            "highlight" => self.send_theme(),
+            _ => {}
+        }
+        self.save_config();
+        self.emit("settings", self.settings_data());
     }
 
-    fn properties(self: &Rc<Self>) {
+    fn file_rows(&self, p: &Path) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        if let Ok(m) = std::fs::metadata(p) {
+            let kb = m.len() as f64 / 1024.0;
+            rows.push(("File size", if kb < 1024.0 { format!("{kb:.0} KB") } else { format!("{:.1} MB", kb / 1024.0) }));
+        }
+        rows.push(("Location", home_short(p)));
+        rows
+    }
+
+    fn properties(&mut self) {
         let Some(d) = self.view.doc() else { return };
-        let mut lines: Vec<(String, String)> = Vec::new();
-        let get = |o: Option<glib::GString>| o.map(|s| s.to_string()).filter(|s| !s.trim().is_empty());
-        if let Some(t) = &d.title {
-            lines.push(("Title".into(), t.clone()));
-        }
-        if let Some(a) = get(d.inner.author()) {
-            lines.push(("Author".into(), a));
-        }
-        if let Some(s) = get(d.inner.subject()) {
-            lines.push(("Subject".into(), s));
-        }
-        lines.push(("Pages".into(), d.n_pages().to_string()));
-        if let Some(p) = d.pages.first() {
-            lines.push(("Page size".into(), format!("{:.0} × {:.0} mm", p.w / 72.0 * 25.4, p.h / 72.0 * 25.4)));
-        }
-        if let Some(v) = get(d.inner.pdf_version_string()) {
-            lines.push(("Format".into(), v));
-        }
-        if let Some(p) = get(d.inner.producer()) {
-            lines.push(("Producer".into(), p));
-        }
-        if let Some(c) = get(d.inner.creator()) {
-            lines.push(("Creator".into(), c));
-        }
-        if let Ok(m) = std::fs::metadata(&d.path) {
-            lines.push(("File size".into(), format!("{:.1} MB", m.len() as f64 / 1_048_576.0)));
-        }
-        lines.push(("Location".into(), home_short(&d.path)));
-        let text = lines.iter().map(|(k, v)| format!("{k}:  {v}")).collect::<Vec<_>>().join("\n");
-        ui::ask(&self.modal, &text, vec![("Close", true, Rc::new(|| {}))]);
+        let get = |o: Option<glib::GString>| o.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let size = d.pages.first().map(|p| format!("{:.0} × {:.0} mm", p.w / 72.0 * 25.4, p.h / 72.0 * 25.4));
+        let mut rows: Vec<(&str, String)> = [
+            ("Title", d.title.clone()),
+            ("Author", get(d.inner.author())),
+            ("Subject", get(d.inner.subject())),
+            ("Pages", Some(d.n_pages().to_string())),
+            ("Page size", size),
+            ("Format", get(d.inner.pdf_version_string())),
+            ("Producer", get(d.inner.producer())),
+            ("Creator", get(d.inner.creator())),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect();
+        rows.extend(self.file_rows(&d.path));
+        self.open_modal("info", json!({"title": "Properties", "rows": rows}));
     }
 
-    fn print(self: &Rc<Self>) {
-        let Some(doc) = self.view.doc() else { return };
-        let op = gtk::PrintOperation::new();
-        op.set_n_pages(doc.n_pages() as i32);
-        op.set_use_full_page(false);
-        op.set_embed_page_setup(true);
-        let d = doc.clone();
-        op.connect_draw_page(move |_, ctx, page| {
-            let Some(p) = d.inner.page(page) else { return };
-            let (pw, ph) = p.size();
-            let cr = ctx.cairo_context();
-            let s = (ctx.width() / pw).min(ctx.height() / ph);
-            cr.scale(s, s);
-            p.render_for_printing(&cr);
-        });
-        if let Err(e) = op.run(gtk::PrintOperationAction::PrintDialog, Some(&self.window)) {
-            self.toast.show(&format!("Print failed: {e}"));
+    // ---------------------------------------------------------------- commands
+
+    fn set_fullscreen(&mut self, on: bool) {
+        self.fullscreen = on;
+        self.emit("fullscreen", json!({"on": on}));
+    }
+
+    /// Fullscreen, no bars, one page at a time fitted to the screen. Again (or Escape) restores.
+    fn toggle_presentation(&mut self) {
+        let page = self.view.current_page();
+        match self.presenting.take() {
+            Some((opts, fit, zoom)) => {
+                self.set_fullscreen(false);
+                self.focus_mode = false;
+                self.view.set_opts(opts);
+                match fit {
+                    Fit::None => self.view.set_zoom(zoom, None),
+                    f => self.view.set_fit(f),
+                }
+                self.view.next_page(0);
+            }
+            None => {
+                self.presenting = Some((self.view.opts(), self.view.fit(), self.view.zoom()));
+                self.set_fullscreen(true);
+                self.focus_mode = true;
+                let o = self.view.opts();
+                self.view.set_opts(Opts { continuous: false, dual: false, ..o });
+                self.view.set_fit(Fit::Page);
+                self.view.start_at(Place { page, y: 0.0 });
+                self.toast("Space or arrows to move, Esc to leave");
+            }
         }
+    }
+
+    fn glide(&mut self, dx: f64, dy: f64) {
+        let dir = dy.signum() as i32;
+        if dy == 0.0 || !self.view.flip_at_edge(dir) {
+            self.emit("glide", json!({"dx": dx, "dy": dy}));
+        }
+    }
+
+    /// Messages from the interface that carry a value. Everything a user can ask for by name
+    /// is a command below.
+    fn message(&mut self, id: &str, arg: &str) -> bool {
+        let row = || arg.parse::<usize>().unwrap_or(usize::MAX);
+        match id {
+            "start" => {
+                self.send_theme();
+                self.emit("tips", self.tips());
+                if let Some(d) = theme::wal_dir() {
+                    self.emit("watch-theme", json!({"dir": d.to_string_lossy()}));
+                }
+                if let Some(f) = self.file.take() {
+                    self.open_path(&f, None);
+                }
+                // Nothing to open, or it did not open (missing, or waiting for its password).
+                if self.kind == Kind::Empty {
+                    self.send_recents();
+                }
+            }
+            "open-path" => self.open_path(Path::new(arg), None),
+            "set" => self.set(arg),
+            "goto" => match self.view.doc().and_then(|d| d.find_page(arg)) {
+                Some(p) => {
+                    self.view.go_to_page(p);
+                    self.focus("view");
+                }
+                None => self.toast("No such page"),
+            },
+            "show-page" => self.view.go_to_page(row()),
+            "tab" => {
+                self.tab = match arg {
+                    "pages" => "pages",
+                    "marks" => "marks",
+                    _ => "contents",
+                };
+                self.state.sidebar = true;
+                if self.tab == "marks" {
+                    self.load_marks();
+                }
+            }
+            "outline-go" => {
+                if let Some(act) = self.rows.get(row()).and_then(|&i| self.outline.as_ref()?.get(i)).map(|n| n.act.clone()) {
+                    self.act(act);
+                }
+            }
+            "outline-fold" => {
+                if let Some(&i) = self.rows.get(row()) {
+                    if !self.closed.remove(&i) {
+                        self.closed.insert(i);
+                    }
+                    self.send_outline();
+                }
+            }
+            "mark-go" => {
+                if let Some((p, r)) = self.marks.get(row()).map(|m| (m.0, m.1)) {
+                    self.view.reveal_rect(p, r);
+                }
+            }
+            "find-text" => {
+                self.find_text = arg.to_string();
+                self.start_find();
+            }
+            "find-case" => {
+                self.find_case = !self.find_case;
+                self.start_find();
+            }
+            "color" => {
+                // From the selection's popup: highlight in this color, and remember it.
+                if let Some(c) = self.pal.resolve(arg) {
+                    let recolor = self.view.picked_color().is_some();
+                    self.view.highlight(Some((c[0], c[1], c[2])));
+                    if !recolor && self.cfg.app.highlight != arg {
+                        self.set_highlight_color(arg);
+                    }
+                }
+            }
+            "picker-filter" => {
+                if let Some(p) = &mut self.picker {
+                    p.filter(arg);
+                    let items = p.json();
+                    self.emit("picker", items);
+                }
+            }
+            "picker-pick" => {
+                let act = self.picker.as_ref().and_then(|p| p.act(row()));
+                if let Some(act) = act {
+                    self.close_modal();
+                    self.act(act);
+                }
+            }
+            "picker-enter" => {
+                let zoom = arg.trim().trim_end_matches('%').trim().parse::<f64>().ok().filter(|z| *z > 0.0);
+                if let (Some(z), true) = (zoom, self.picker.as_ref().is_some_and(|p| p.free_zoom)) {
+                    self.close_modal();
+                    self.set_zoom(z / 100.0);
+                }
+            }
+            "answer" => {
+                let ask = self.ask.take();
+                self.close_modal();
+                match ask {
+                    Some(Ask::Password(p)) => self.open_path(&p, Some(arg.to_string())),
+                    Some(Ask::Page) => return self.message("goto", arg),
+                    None => {}
+                }
+            }
+            "modal-close" => self.close_modal(),
+            "fullscreen-is" => self.fullscreen = arg == "true",
+            "say" => self.toast(arg),
+            "copy-text" => self.emit("copy", json!({"text": arg})),
+            id if id.starts_with("web-") => self.web_report(&id[4..], arg),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Command labels with their first key, for tooltips.
+    fn tips(&self) -> Value {
+        COMMANDS
+            .iter()
+            .map(|c| {
+                let label = c.label.trim_end_matches('…');
+                let key = self.keymap.first_key(c).map(|k| keymap::pretty(&k)).unwrap_or_default();
+                (c.id.to_string(), json!({"label": label, "key": key}))
+            })
+            .collect::<Map<_, _>>()
+            .into()
+    }
+
+    pub fn run(&mut self, id: &str, arg: &str) {
+        if crate::debug() && id != "web-scroll" {
+            eprintln!("run {id} {}", arg.chars().take(80).collect::<String>());
+        }
+        self.stale = true;
+        if self.message(id, arg) || (self.kind == Kind::Html && self.run_web(id)) {
+            return;
+        }
+        let has = self.kind == Kind::Pdf;
+        let any = self.kind != Kind::Empty;
+        match id {
+            "open" => {
+                let dir = self.path().and_then(|p| p.parent().map(Path::to_path_buf));
+                self.emit("choose", json!({"dir": dir.map(|d| d.to_string_lossy().into_owned())}));
+            }
+            "open-recent" => self.pick_recent(),
+            "reload" => self.reload(true),
+            "print" if has => {
+                if let Some(d) = self.view.doc() {
+                    self.emit("print", json!({"path": d.path.to_string_lossy(), "temporary": false, "title": file_name(&d.path)}));
+                }
+            }
+            "copy-path" => {
+                if let Some(p) = self.path() {
+                    self.emit("copy", json!({"text": p.to_string_lossy()}));
+                    self.toast("Path copied");
+                }
+            }
+            "properties" => self.properties(),
+            "close" => self.emit("close", Value::Null),
+            "sidebar" if any => {
+                self.state.sidebar = !self.side_open();
+                self.focus_mode &= !self.state.sidebar;
+                self.refresh_side();
+            }
+            "goto-page" if has => {
+                if self.cfg.app.topbar && !self.focus_mode {
+                    self.focus("page");
+                } else {
+                    self.ask = Some(Ask::Page);
+                    self.open_modal("prompt", json!({"text": "Go to page", "hidden": false, "hint": format!("1 to {}", self.view.n_pages())}));
+                }
+            }
+            "outline" if has => {
+                self.load_outline();
+                self.pick_outline();
+            }
+            "next-page" => self.view.next_page(1),
+            "prev-page" => self.view.next_page(-1),
+            "first-page" if has => self.view.go_to_page(0),
+            "last-page" if has => self.view.go_to_page(self.view.n_pages().saturating_sub(1)),
+            "back" => self.view.history(false),
+            "forward" => self.view.history(true),
+            "scroll-down" => self.glide(0.0, 72.0),
+            "scroll-up" => self.glide(0.0, -72.0),
+            "scroll-left" => self.glide(-72.0, 0.0),
+            "scroll-right" => self.glide(72.0, 0.0),
+            "screen-down" | "screen-up" => {
+                let h = self.view.size().1;
+                let step = (h - 56.0).max(h * 0.5);
+                self.glide(0.0, if id == "screen-down" { step } else { -step });
+            }
+            "zoom-in" => self.view.zoom_step(1),
+            "zoom-out" => self.view.zoom_step(-1),
+            "zoom-reset" => self.view.zoom_step(0),
+            "zoom-pick" if any => self.pick_zoom(),
+            "fit-width" => self.view.set_fit(if self.view.fit() == Fit::Width { Fit::None } else { Fit::Width }),
+            "fit-page" => self.view.set_fit(if self.view.fit() == Fit::Page { Fit::None } else { Fit::Page }),
+            "continuous" | "dual" | "cover" => {
+                let mut o = self.view.opts();
+                match id {
+                    "continuous" => o.continuous = !o.continuous,
+                    "dual" => o.dual = !o.dual,
+                    _ => o.cover = !o.cover,
+                }
+                self.view.set_opts(o);
+                let c = &mut self.cfg.view;
+                (c.continuous, c.dual, c.cover) = (o.continuous, o.dual, o.cover);
+                self.save_config();
+            }
+            "night" => {
+                self.cfg.view.night = !self.cfg.view.night;
+                self.save_config();
+                self.apply_view_colors();
+            }
+            "rotate-right" | "rotate-left" if has => {
+                self.view.rotate(if id == "rotate-right" { 90 } else { -90 });
+                self.thumb_gen += 1;
+            }
+            "presentation" if has => self.toggle_presentation(),
+            "links" if has => self.pick_link(),
+            "focus" => {
+                self.focus_mode = !self.focus_mode;
+                if !self.focus_mode {
+                    self.refresh_side();
+                }
+            }
+            "topbar" => {
+                self.cfg.app.topbar = self.focus_mode || !self.cfg.app.topbar;
+                self.focus_mode = false;
+                self.save_config();
+            }
+            "theme-mode" => {
+                let next = match self.cfg.app.mode.as_str() {
+                    "system" => "light",
+                    "light" => "dark",
+                    _ => "system",
+                };
+                self.cfg.app.mode = next.into();
+                self.save_config();
+                self.apply_theme();
+                self.toast(format!("Color mode: {next}"));
+            }
+            "fullscreen" => self.set_fullscreen(!self.fullscreen),
+            "find" if any => self.open_find(),
+            "find-next" | "find-prev" if any => {
+                if self.find_open {
+                    self.find_step(if id == "find-next" { 1 } else { -1 });
+                } else {
+                    self.open_find();
+                }
+            }
+            "copy" => {
+                let t = self.view.selected_text();
+                if !t.is_empty() {
+                    self.emit("copy", json!({"text": t}));
+                    self.toast("Copied");
+                }
+            }
+            "select-all" if has => self.view.select_page(),
+            "highlight" if has => {
+                if !self.view.highlight(None) {
+                    self.toast("Select some text to highlight");
+                }
+            }
+            "unhighlight" if has => {
+                if !self.view.remove_highlight() {
+                    self.toast("No highlight here: click one or select over it first");
+                }
+            }
+            "highlight-color" => self.pick_color(),
+            "undo" | "redo" if has => {
+                if !self.view.undo(id == "redo") {
+                    self.toast(format!("Nothing to {id}"));
+                }
+            }
+            "highlights" if has => {
+                self.modal = Some("wait-marks");
+                self.load_marks();
+            }
+            "escape" => {
+                if self.presenting.is_some() {
+                    self.toggle_presentation();
+                } else if self.find_open {
+                    self.close_find();
+                } else if self.view.clear_selection() {
+                } else if self.focus_mode {
+                    self.run("focus", "");
+                } else if self.fullscreen {
+                    self.set_fullscreen(false);
+                }
+            }
+            "menu" => self.menu(),
+            "palette" => self.palette(),
+            "settings" => self.open_modal("settings", self.settings_data()),
+            "shortcuts" => self.shortcuts(),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An app on the sample PDF. Settings and state live in a scratch directory.
+    fn app() -> App {
+        static DIR: std::sync::Once = std::sync::Once::new();
+        DIR.call_once(|| {
+            let d = std::env::temp_dir().join(format!("docview-app-test-{}", std::process::id()));
+            // SAFETY: before any test in this process reads these.
+            unsafe {
+                for k in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] {
+                    std::env::set_var(k, &d);
+                }
+            }
+        });
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.pdf");
+        let mut a = App::new(Config::default(), Some(file));
+        a.run("start", "");
+        a.resize(900.0, 700.0, 1.0);
+        a.take_events();
+        a
+    }
+
+    fn state(a: &App, k: &str) -> Value {
+        a.shown[k].clone()
+    }
+
+    #[test]
+    fn every_command_is_handled() {
+        // A command that no arm of `run` knows would do nothing at all: look for its name.
+        let src = include_str!("app.rs");
+        let body = &src[src.find("fn run_web").unwrap()..src.find("mod tests").unwrap()];
+        for c in COMMANDS {
+            assert!(body.contains(&format!("\"{}\"", c.id)), "{} is not dispatched", c.id);
+        }
+    }
+
+    #[test]
+    fn only_changes_are_sent() {
+        let mut a = app();
+        a.run("next-page", "");
+        let ev = a.take_events();
+        let st = ev.iter().find(|e| e.name == "state").unwrap();
+        assert!(st.data.contains("\"page\":1") && !st.data.contains("\"pages\""), "{}", st.data);
+        a.run("nonsense", "");
+        assert!(a.take_events().is_empty());
+    }
+
+    #[test]
+    fn keys_go_where_the_focus_is() {
+        let mut a = app();
+        let (n, f) = ('N' as i32, 'F' as i32);
+        assert!(a.key(n, 0, 0));
+        assert!(!a.key(n, 0, focus::TEXT));
+        assert!(a.key(f, keymap::CTRL, focus::TEXT));
+        a.take_events();
+        assert_eq!(state(&a, "find"), true);
+        assert!(a.key(0x0100_0000, 0, focus::FIND));
+        a.take_events();
+        assert_eq!(state(&a, "find"), false);
+        // A dialog keeps every key but Escape.
+        a.run("settings", "");
+        assert!(!a.key(n, 0, 0) && a.key(0x0100_0000, 0, 0) && a.modal.is_none());
+    }
+
+    #[test]
+    fn web_links_never_load_here() {
+        let mut a = app();
+        assert!(!a.web_allow("https://example.invalid/", false));
+        assert!(a.web_allow("about:blank", true));
+        assert!(a.web_allow("file:///nonexistent/x.html", true));
+        assert!(!a.web_allow("file:///nonexistent/x.pdf", true));
+    }
+
+    #[test]
+    fn typed_zoom_works_in_the_picker() {
+        let mut a = app();
+        a.run("zoom-pick", "");
+        a.run("picker-enter", "133%");
+        a.take_events();
+        assert_eq!(state(&a, "zoom"), "133%");
+        assert!(a.modal.is_none());
+    }
+
+    #[test]
+    fn folded_sections_show_as_their_parent() {
+        let mut a = app();
+        let node = |d| Node { title: format!("t{d}"), depth: d, page: String::new(), at: None, act: Act::None };
+        a.set_outline([0, 1, 1, 0, 1].map(node).into());
+        assert_eq!(a.rows, [0, 1, 2, 3, 4]);
+        a.run("outline-fold", "0");
+        assert_eq!(a.rows, [0, 3, 4]);
+        assert_eq!((a.row_of(2), a.row_of(4)), (Some(0), Some(2)));
     }
 }

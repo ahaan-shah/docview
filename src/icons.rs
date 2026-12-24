@@ -1,9 +1,7 @@
-//! Lucide icons (the same set allwrite uses), drawn with cairo from their SVG source so they
-//! take the widget's CSS color and stroke exactly like allwrite's 17px, 1.75-stroke icons.
+//! Lucide icons drawn with cairo from their SVG source, in any color and pixel size, with
+//! filefinder's 1.75 stroke. This keeps Qt's SVG module out of the process.
 //! Only the SVG subset Lucide uses is supported: path, circle, ellipse, rect, line, polyline.
 
-use gtk::prelude::*;
-use gtk::{cairo, glib};
 
 const ICONS: &[(&str, &str)] = &[
     ("open", include_str!("../data/icons/open.svg")),
@@ -31,36 +29,46 @@ const ICONS: &[(&str, &str)] = &[
     ("file", include_str!("../data/icons/file.svg")),
     ("refresh", include_str!("../data/icons/refresh.svg")),
     ("external", include_str!("../data/icons/external.svg")),
+    ("menu", include_str!("../data/icons/menu.svg")),
+    ("sidebar", include_str!("../data/icons/sidebar.svg")),
+    ("trash", include_str!("../data/icons/trash.svg")),
+    ("recent", include_str!("../data/icons/recent.svg")),
+    ("pages", include_str!("../data/icons/pages.svg")),
+    ("rotate", include_str!("../data/icons/rotate.svg")),
+    ("present", include_str!("../data/icons/present.svg")),
+    ("info", include_str!("../data/icons/info.svg")),
+    ("check", include_str!("../data/icons/check.svg")),
+    ("keyboard", include_str!("../data/icons/keyboard.svg")),
+    ("web", include_str!("../data/icons/web.svg")),
+    ("cover", include_str!("../data/icons/cover.svg")),
 ];
 
 pub fn svg(name: &str) -> Option<&'static str> {
     ICONS.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
 }
 
-/// A widget drawing the named icon at `size` px in the current CSS color.
-pub fn icon(name: &str, size: i32) -> gtk::Widget {
-    let shapes = svg(name).map(parse).unwrap_or_default();
-    let area = gtk::DrawingArea::builder().content_width(size).content_height(size).can_target(false).build();
-    area.add_css_class("icon");
-    area.set_halign(gtk::Align::Center);
-    area.set_valign(gtk::Align::Center);
-    area.set_draw_func(move |a, cr, w, h| {
-        let c = a.color();
-        cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, c.alpha() as f64);
-        let s = (w.min(h) as f64) / 24.0;
-        cr.translate((w as f64 - 24.0 * s) / 2.0, (h as f64 - 24.0 * s) / 2.0);
+/// The icon as premultiplied BGRA rows, `size` device pixels square, in color 0xAARRGGBB.
+pub fn render(name: &str, size: i32, argb: u32) -> Option<Vec<u8>> {
+    let shapes = parse(svg(name)?);
+    let size = size.clamp(8, 512);
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).ok()?;
+    {
+        let cr = cairo::Context::new(&surface).ok()?;
+        let ch = |shift: u32| ((argb >> shift) & 255) as f64 / 255.0;
+        cr.set_source_rgba(ch(16), ch(8), ch(0), ch(24));
+        let s = size as f64 / 24.0;
         cr.scale(s, s);
         cr.set_line_width(1.75);
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_join(cairo::LineJoin::Round);
         for shape in &shapes {
-            draw_shape(cr, shape);
+            draw_shape(&cr, shape);
             let _ = cr.stroke();
         }
-    });
-    // The icon color follows the button's :hover / .active state.
-    area.connect_state_flags_changed(|a, _| a.queue_draw());
-    area.upcast()
+    }
+    surface.flush();
+    let data = surface.data().ok()?; // 4-byte pixels: the stride is always size * 4
+    Some(data.to_vec())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -419,9 +427,9 @@ fn draw_shape(cr: &cairo::Context, s: &Shape) {
     }
 }
 
-/// Render an icon to a texture (used for the window's fallback icon and tests).
-#[allow(dead_code)]
-pub fn bounds_ok(name: &str) -> bool {
+/// Whether an icon draws something, inside its viewbox.
+#[cfg(test)]
+fn bounds_ok(name: &str) -> bool {
     let Some(src) = svg(name) else { return false };
     let shapes = parse(src);
     let Ok(surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, 24, 24) else { return false };
@@ -435,7 +443,6 @@ pub fn bounds_ok(name: &str) -> bool {
         }
         cr.new_path();
     }
-    let _ = glib::MainContext::default();
     ok
 }
 

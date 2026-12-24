@@ -129,103 +129,25 @@ pub fn builtin(portal: PortalState, source: &'static str, map: &BTreeMap<String,
         .into_theme(source, map)
 }
 
-/// `mode`: "light" / "dark" force the built-in palette; anything else ("system") follows pywal,
-/// then the desktop portal.
+/// `mode`: "light" / "dark" use pywal's palette when it is that kind, else the built-in one.
+/// Anything else ("system") follows pywal, then the desktop's light / dark setting.
 pub fn current(mode: &str, portal: PortalState, map: &BTreeMap<String, String>) -> Theme {
+    let wal = wal_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|j| parse_pywal(&j, map));
     match mode {
-        "light" => return builtin(PortalState { scheme: Some(2), ..portal }, "light", map),
-        "dark" => return builtin(PortalState { scheme: Some(1), ..portal }, "dark", map),
+        "light" | "dark" => {
+            let dark = mode == "dark";
+            return match wal {
+                Some(t) if t.dark == dark => t,
+                _ => builtin(PortalState { scheme: Some(if dark { 1 } else { 2 }), ..portal }, "builtin", map),
+            };
+        }
         _ => {}
     }
-    if let Some(t) = wal_file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|j| parse_pywal(&j, map))
-    {
+    if let Some(t) = wal {
         return t;
     }
     let source = if portal.scheme.is_some() { "portal" } else { "builtin" };
     builtin(portal, source, map)
-}
-
-// ---- XDG desktop portal (only consulted when pywal is absent) ----
-
-const DEST: &str = "org.freedesktop.portal.Desktop";
-const PATH: &str = "/org/freedesktop/portal/desktop";
-const IFACE: &str = "org.freedesktop.portal.Settings";
-const NS: &str = "org.freedesktop.appearance";
-
-fn unwrap_variant(mut v: gtk::glib::Variant) -> gtk::glib::Variant {
-    while v.type_().as_str() == "v" {
-        match v.as_variant() {
-            Some(inner) => v = inner,
-            None => break,
-        }
-    }
-    v
-}
-
-fn apply_setting(st: &mut PortalState, key: &str, value: gtk::glib::Variant) {
-    let value = unwrap_variant(value);
-    match key {
-        "color-scheme" => st.scheme = value.get::<u32>(),
-        "accent-color" => st.accent = value.get::<(f64, f64, f64)>(),
-        _ => {}
-    }
-}
-
-/// Must be called on the GTK main thread. `on_change` runs on that thread too.
-pub fn init_portal(
-    state: &'static std::sync::Mutex<PortalState>,
-    on_change: impl Fn() + 'static,
-) {
-    use gtk::gio;
-    use gtk::glib::prelude::*;
-
-    let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
-        return;
-    };
-    for key in ["color-scheme", "accent-color"] {
-        let res = conn.call_sync(
-            Some(DEST),
-            PATH,
-            IFACE,
-            "Read",
-            Some(&(NS, key).to_variant()),
-            None,
-            gio::DBusCallFlags::NONE,
-            400,
-            gio::Cancellable::NONE,
-        );
-        if let Ok(reply) = res
-            && reply.n_children() > 0 {
-                apply_setting(&mut state.lock().unwrap(), key, reply.child_value(0));
-            }
-    }
-    #[allow(deprecated)]
-    let _id = conn.signal_subscribe(
-        Some(DEST),
-        Some(IFACE),
-        Some("SettingChanged"),
-        Some(PATH),
-        None,
-        gio::DBusSignalFlags::NONE,
-        move |_, _, _, _, _, params| {
-            if params.n_children() < 3 {
-                return;
-            }
-            let ns = params.child_value(0);
-            let key = params.child_value(1);
-            if ns.str() != Some(NS) {
-                return;
-            }
-            if let Some(key) = key.str() {
-                apply_setting(&mut state.lock().unwrap(), key, params.child_value(2));
-                on_change();
-            }
-        },
-    );
-    // The session bus connection is a process-wide singleton; keep it alive.
-    std::mem::forget(conn);
 }
 
 #[cfg(test)]

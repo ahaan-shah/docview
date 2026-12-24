@@ -2,8 +2,8 @@
 //! with a top-left origin (`Rect`), so another engine could slot in behind the same API.
 
 use poppler::ffi;
-use gtk::gio::prelude::*;
-use gtk::glib::object::ObjectType;
+use glib::prelude::*;
+
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 
@@ -105,7 +105,7 @@ pub struct Doc {
 }
 
 pub fn uri_for(path: &Path) -> String {
-    gtk::gio::File::for_path(path).uri().to_string()
+    glib::filename_to_uri(path, None).map(|u| u.to_string()).unwrap_or_default()
 }
 
 /// Open a document. Used by the main thread and by the worker threads (each has its own copy:
@@ -325,14 +325,9 @@ impl Doc {
         p.selected_text(style.poppler(), &mut r).map(|s| s.to_string()).unwrap_or_default()
     }
 
-    pub fn page_text(&self, page: usize) -> String {
-        self.page(page).and_then(|p| p.text()).map(|s| s.to_string()).unwrap_or_default()
-    }
-
-    /// Highlight annotations on a page: (bounding rect, quads).
-    pub fn highlights(&self, page: usize) -> Vec<(Rect, Vec<Rect>)> {
-        let Some(p) = self.page(page) else { return Vec::new() };
-        page_highlights(&p).into_iter().map(|(b, q, _)| (b, q)).collect()
+    /// Highlight annotations on a page: (bounding rect, quads, color).
+    pub fn marks(&self, page: usize) -> Vec<(Rect, Vec<Rect>, (u8, u8, u8))> {
+        self.page(page).map(|p| page_highlights(&p)).unwrap_or_default()
     }
 
     /// Add a highlight annotation covering `rects` (points, top-left origin).
@@ -348,15 +343,15 @@ impl Doc {
         }
         unsafe {
             let mut rect = ffi::PopplerRectangle { x1: bound.x0, y1: h - bound.y1, x2: bound.x1, y2: h - bound.y0 };
-            let quads = gtk::glib::ffi::g_array_sized_new(0, 0, std::mem::size_of::<ffi::PopplerQuadrilateral>() as u32, rects.len() as u32);
+            let quads = glib::ffi::g_array_sized_new(0, 0, std::mem::size_of::<ffi::PopplerQuadrilateral>() as u32, rects.len() as u32);
             for r in rects {
                 let pt = |x: f64, y: f64| ffi::PopplerPoint { x, y: h - y };
                 // PDF order: top-left, top-right, bottom-left, bottom-right.
                 let q = ffi::PopplerQuadrilateral { p1: pt(r.x0, r.y0), p2: pt(r.x1, r.y0), p3: pt(r.x0, r.y1), p4: pt(r.x1, r.y1) };
-                gtk::glib::ffi::g_array_append_vals(quads, &q as *const _ as *const _, 1);
+                glib::ffi::g_array_append_vals(quads, &q as *const _ as *const _, 1);
             }
             let annot = ffi::poppler_annot_text_markup_new_highlight(self.inner.as_ptr(), &mut rect, quads);
-            gtk::glib::ffi::g_array_unref(quads);
+            glib::ffi::g_array_unref(quads);
             if annot.is_null() {
                 return false;
             }
@@ -368,7 +363,7 @@ impl Doc {
             ffi::poppler_annot_set_color(annot, &mut color);
             ffi::poppler_annot_set_flags(annot, ffi::POPPLER_ANNOT_FLAG_PRINT);
             ffi::poppler_page_add_annot(p.as_ptr(), annot);
-            gtk::glib::gobject_ffi::g_object_unref(annot as *mut _);
+            glib::gobject_ffi::g_object_unref(annot as *mut _);
         }
         true
     }
@@ -390,7 +385,7 @@ impl Doc {
                     let whole = Rect::new(a.x1, h - a.y2, a.x2, h - a.y1);
                     let hit = if quads.is_empty() { whole.intersects(&area) } else { quads.iter().any(|q| q.intersects(&area)) };
                     if hit {
-                        gtk::glib::gobject_ffi::g_object_ref((*m).annot as *mut _);
+                        glib::gobject_ffi::g_object_ref((*m).annot as *mut _);
                         let color = annot_color((*m).annot);
                         let quads = if quads.is_empty() { vec![whole] } else { quads };
                         doomed.push(((*m).annot, quads, color));
@@ -401,7 +396,7 @@ impl Doc {
             ffi::poppler_page_free_annot_mapping(list);
             for (a, _, _) in &doomed {
                 ffi::poppler_page_remove_annot(p.as_ptr(), *a);
-                gtk::glib::gobject_ffi::g_object_unref(*a as *mut _);
+                glib::gobject_ffi::g_object_unref(*a as *mut _);
             }
         }
         doomed.into_iter().map(|(_, q, c)| (q, c)).collect()
@@ -445,11 +440,39 @@ pub fn page_highlights(p: &poppler::Page) -> Vec<(Rect, Vec<Rect>, (u8, u8, u8))
     out
 }
 
+/// Text as one line, with single spaces.
+pub fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Highlights of a page with the text under them, for the sidebar's list.
+pub fn marks_with_text(p: &poppler::Page) -> Vec<(Rect, String, (u8, u8, u8))> {
+    page_highlights(p)
+        .into_iter()
+        .map(|(bound, quads, color)| {
+            let lines = if quads.is_empty() { vec![bound] } else { quads };
+            let text: Vec<String> = lines
+                .iter()
+                .map(|q| {
+                    let mid = q.y0 + q.h() / 2.0;
+                    let mut r = poppler::Rectangle::new();
+                    r.set_x1(q.x0 + 0.5);
+                    r.set_y1(mid);
+                    r.set_x2(q.x1 - 0.5);
+                    r.set_y2(mid);
+                    p.selected_text(poppler::SelectionStyle::Glyph, &mut r).map(|s| s.to_string()).unwrap_or_default()
+                })
+                .collect();
+            (bound, one_line(&text.join(" ")), color)
+        })
+        .collect()
+}
+
 /// Render a page with every annotation except highlights, which poppler draws with rounded
 /// ends. Returns false when this poppler is older than 25.02 (no `poppler_page_render_full`);
 /// the caller then falls back to a normal render. Looked up at run time so the release build
 /// still runs on Ubuntu 24.04's poppler.
-pub fn render_without_highlights(p: &poppler::Page, cr: &gtk::cairo::Context) -> bool {
+pub fn render_without_highlights(p: &poppler::Page, cr: &cairo::Context) -> bool {
     type RenderFull = unsafe extern "C" fn(*mut ffi::PopplerPage, *mut std::ffi::c_void, i32, u32);
     static F: std::sync::OnceLock<Option<RenderFull>> = std::sync::OnceLock::new();
     let f = F.get_or_init(|| unsafe {
@@ -470,7 +493,7 @@ unsafe fn annot_color(annot: *mut ffi::PopplerAnnot) -> (u8, u8, u8) {
             return (255, 220, 0);
         }
         let out = (((*c).red / 257) as u8, ((*c).green / 257) as u8, ((*c).blue / 257) as u8);
-        gtk::glib::ffi::g_free(c as *mut _);
+        glib::ffi::g_free(c as *mut _);
         out
     }
 }
@@ -492,7 +515,7 @@ unsafe fn annot_quads(annot: *mut ffi::PopplerAnnotTextMarkup, h: f64) -> Vec<Re
             let (y0, y1) = (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max));
             out.push(Rect::new(x0, h - y1, x1, h - y0));
         }
-        gtk::glib::ffi::g_array_unref(arr);
+        glib::ffi::g_array_unref(arr);
     }
     out
 }

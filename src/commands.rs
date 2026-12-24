@@ -30,12 +30,12 @@ const fn h(id: &'static str, label: &'static str, keys: &'static [&'static str],
 pub const COMMANDS: &[Command] = &[
     // File
     c("open", "Open file…", &["Ctrl+O"], Some("open"), "File"),
-    c("open-recent", "Open recent…", &["Ctrl+Shift+R"], None, "File"),
+    c("open-recent", "Open recent…", &["Ctrl+Shift+R"], Some("recent"), "File"),
     c("reload", "Reload document", &["Ctrl+R"], Some("refresh"), "File"),
     c("open-external", "Open in web browser", &["Ctrl+Shift+B"], Some("external"), "File"),
     c("print", "Print…", &["Ctrl+Shift+P"], Some("print"), "File"),
-    c("copy-path", "Copy file path", &[], None, "File"),
-    c("properties", "Document properties", &["Ctrl+I"], None, "File"),
+    c("copy-path", "Copy file path", &[], Some("copy"), "File"),
+    c("properties", "Document properties", &["Ctrl+I"], Some("info"), "File"),
     c("close", "Close window", &["Ctrl+W", "Ctrl+Q"], None, "File"),
     // Navigate
     c("goto-page", "Go to page…", &["Ctrl+G", "Ctrl+L"], None, "Navigate"),
@@ -54,6 +54,7 @@ pub const COMMANDS: &[Command] = &[
     h("screen-down", "Scroll a screen down", &["PageDown", "Space"], "Navigate"),
     h("screen-up", "Scroll a screen up", &["PageUp", "Shift+Space"], "Navigate"),
     // View
+    c("sidebar", "Toggle sidebar", &["F9", "S"], Some("sidebar"), "View"),
     c("zoom-in", "Zoom in", &["Ctrl+=", "Ctrl+Shift+=", "=", "Shift+="], Some("zoom-in"), "View"),
     c("zoom-out", "Zoom out", &["Ctrl+-", "-"], Some("zoom-out"), "View"),
     c("zoom-reset", "Actual size (100%)", &["Ctrl+0", "0"], None, "View"),
@@ -61,14 +62,14 @@ pub const COMMANDS: &[Command] = &[
     c("fit-width", "Fit width", &["W"], Some("fit-width"), "View"),
     c("fit-page", "Fit page", &["F"], Some("fit-page"), "View"),
     c("continuous", "Toggle continuous scrolling", &["C"], Some("continuous"), "View"),
-    c("dual", "Toggle dual pages", &["D"], Some("dual"), "View"),
-    c("cover", "Toggle cover page in dual mode", &["Shift+D"], None, "View"),
+    c("dual", "Toggle two pages side by side", &["D"], Some("dual"), "View"),
+    c("cover", "Toggle cover page on its own", &["Shift+D"], Some("cover"), "View"),
     c("night", "Toggle night mode", &["I", "Ctrl+Shift+N"], Some("night"), "View"),
-    c("rotate-right", "Rotate clockwise", &["Ctrl+Right", "R"], None, "View"),
+    c("rotate-right", "Rotate clockwise", &["Ctrl+Right", "R"], Some("rotate"), "View"),
     c("rotate-left", "Rotate counterclockwise", &["Ctrl+Left", "Shift+R"], None, "View"),
-    c("presentation", "Presentation mode", &["F5"], None, "View"),
+    c("presentation", "Presentation mode", &["F5"], Some("present"), "View"),
     c("topbar", "Toggle top bar", &["Ctrl+B"], None, "View"),
-    c("focus", "Toggle focus mode (hide both bars)", &["Ctrl+Shift+F"], Some("focus"), "View"),
+    c("focus", "Toggle focus mode (only the document)", &["Ctrl+Shift+F"], Some("focus"), "View"),
     c("theme-mode", "Switch color mode (system, light, dark)", &["Ctrl+Shift+T"], None, "View"),
     c("fullscreen", "Toggle fullscreen", &["F11"], None, "View"),
     // Text
@@ -78,21 +79,30 @@ pub const COMMANDS: &[Command] = &[
     c("copy", "Copy selection", &["Ctrl+C"], Some("copy"), "Text"),
     c("select-all", "Select all text on the page", &["Ctrl+A"], None, "Text"),
     c("highlight", "Highlight selection or match", &["Ctrl+H", "Shift+H"], Some("highlight"), "Text"),
-    c("unhighlight", "Remove highlight", &["Delete", "Shift+Delete"], None, "Text"),
-    c("highlight-color", "Highlight color…", &[], None, "Text"),
+    c("unhighlight", "Remove highlight", &["Delete", "Shift+Delete"], Some("trash"), "Text"),
+    c("highlight-color", "Highlight color…", &[], Some("highlight"), "Text"),
     c("undo", "Undo highlight change", &["Ctrl+Z"], None, "Text"),
     c("redo", "Redo highlight change", &["Ctrl+Shift+Z", "Ctrl+Y"], None, "Text"),
     c("highlights", "Go to highlight…", &["Ctrl+Shift+H"], None, "Text"),
     h("escape", "Clear selection / close", &["Escape"], "Text"),
     // App
-    h("palette", "Command palette", &["Ctrl+P", "Ctrl+Shift+A"], "App"),
+    h("menu", "Menu", &["F10"], "App"),
+    c("palette", "All commands…", &["Ctrl+P", "Ctrl+Shift+A"], Some("palette"), "App"),
     c("settings", "Settings", &["Ctrl+,"], Some("settings"), "App"),
-    c("shortcuts", "Keyboard shortcuts", &["Ctrl+K", "Ctrl+/", "Shift+/", "F1"], None, "App"),
+    c("shortcuts", "Keyboard shortcuts", &["Ctrl+K", "Ctrl+/", "Shift+/", "F1"], Some("keyboard"), "App"),
 ];
 
 pub fn get(id: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.id == id)
 }
+
+/// The top bar's menu, in sections. Entries that do not apply to the open document are left out.
+pub const MENU: &[&[&str]] = &[
+    &["open", "open-recent"],
+    &["continuous", "cover", "rotate-right", "presentation"],
+    &["highlight-color", "open-external", "print", "properties"],
+    &["palette", "shortcuts", "settings"],
+];
 
 #[cfg(test)]
 mod tests {
@@ -105,6 +115,13 @@ mod tests {
         let n = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), n);
+    }
+
+    #[test]
+    fn menu_entries_exist() {
+        for id in MENU.iter().copied().flatten() {
+            assert!(get(id).is_some(), "{id}");
+        }
     }
 
     #[test]

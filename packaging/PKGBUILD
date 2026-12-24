@@ -2,12 +2,12 @@
 pkgname=docview
 pkgver=0.1.4
 pkgrel=1
-pkgdesc="Minimal, low-memory PDF viewer"
+pkgdesc="Fast, low-memory PDF and HTML viewer"
 arch=('x86_64' 'aarch64')
 license=('MIT')
-depends=('gtk4' 'poppler-glib')
+depends=('qt6-base' 'qt6-declarative' 'poppler-glib')
 makedepends=('cargo')
-optdepends=('webkitgtk-6.0: open HTML files' 'python-pywal: live system palette' 'xdg-desktop-portal: file dialogs and light/dark preference')
+optdepends=('qt6-webengine: open HTML files' 'python-pywal: live system palette' 'xdg-desktop-portal: file dialogs and light/dark preference')
 options=('!lto')
 
 build() {

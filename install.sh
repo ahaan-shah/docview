@@ -85,6 +85,11 @@ say "checksum ok"
 tar -xzf "$TMP/$STEM.tar.gz" -C "$TMP"
 SRC="$TMP/$STEM"
 
+# Never replace a working copy with one this system's libraries can't start.
+if [ -x "$BIN" ] && ! why="$("$SRC/docview" --version 2>&1)"; then
+    die "docview ${TAG#v} can't start on this system, so the installed version was kept: $why"
+fi
+
 mkdir -p "$BIN_DIR" "$DATA/applications" "$(dirname "$ICON")"
 # Replace, never write into, a running copy's file.
 install -m 755 "$SRC/docview" "$BIN_DIR/.docview.new"
@@ -105,8 +110,8 @@ case ":$PATH:" in
 *) say "note: $BIN_DIR isn't on your PATH. Add it, or open docview from your app menu" ;;
 esac
 libs="$({ ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null || true; })"
-echo "$libs" | grep -q 'libgtk-4\.so\.1' && echo "$libs" | grep -q 'libpoppler-glib\.so\.8' ||
-    say "note: docview needs GTK 4 and poppler-glib (Arch: gtk4 poppler-glib, Debian/Ubuntu: libgtk-4-1 libpoppler-glib8, Fedora: gtk4 poppler-glib)"
-echo "$libs" | grep -q 'libwebkitgtk-6\.0\.so\.4' ||
-    say "optional: to open HTML files, install WebKitGTK 6 (Arch: webkitgtk-6.0, Debian/Ubuntu: libwebkitgtk-6.0-4, Fedora: webkitgtk6.0)"
+echo "$libs" | grep -q 'libQt6Quick\.so\.6' && echo "$libs" | grep -q 'libpoppler-glib\.so\.8' ||
+    say "note: docview needs Qt 6.8 or newer and poppler-glib (Arch: qt6-declarative poppler-glib, Debian/Ubuntu: qml6-module-qtquick qt6-wayland libpoppler-glib8, Fedora: qt6-qtdeclarative qt6-qtwayland poppler-glib)"
+echo "$libs" | grep -q 'libQt6WebEngineQuick\.so\.6' ||
+    say "optional: to open HTML files, install Qt WebEngine 6.9 or newer (Arch: qt6-webengine, Debian/Ubuntu: qml6-module-qtwebengine, Fedora: qt6-qtwebengine)"
 say "run it with: docview [file]"

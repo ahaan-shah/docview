@@ -11,15 +11,21 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    # Debian 13 has Qt 6.8, the oldest docview supports; Ubuntu 24.04's Qt is too old.
+    container: debian:13
     steps:
+      - name: System libraries
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git g++ pkg-config \
+            qt6-base-dev qt6-declarative-dev libpoppler-glib-dev libpango1.0-dev \
+            qml6-module-qtquick fonts-dejavu-core
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: System libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libpoppler-glib-dev
       - run: cargo test --release
       - run: cargo build --release
       # Smoke test: the generated sample PDF must parse with the same engine.
       - run: cargo run --release --example make_sample -- /tmp/sample.pdf 3
+      # The interface itself, off-screen, on the oldest Qt.
+      - run: scripts/smoke.sh /tmp/sample.pdf tests/fixtures/sample.pdf

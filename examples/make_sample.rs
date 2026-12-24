@@ -1,7 +1,7 @@
 //! Writes a sample PDF (headings, prose, an outline, internal and web links) for tests and
 //! README screenshots: `cargo run --example make_sample -- out.pdf [pages]`.
 
-use gtk::pango;
+use pangocairo::pango;
 
 const W: f64 = 595.0;
 const H: f64 = 842.0;

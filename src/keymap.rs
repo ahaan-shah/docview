@@ -1,8 +1,7 @@
-//! Key combos as strings ("Ctrl+Shift+S"): parsing, matching GDK events, user overrides.
+//! Key combos as strings ("Ctrl+Shift+S"): parsing, matching Qt key events, user overrides.
 //! Same canonical form as allwrite: modifiers in Ctrl, Alt, Shift order, key upper-cased.
 
 use crate::commands::{Command, COMMANDS};
-use gtk::gdk;
 use std::collections::{BTreeMap, HashMap};
 
 fn alias(part: &str) -> Option<&'static str> {
@@ -48,76 +47,87 @@ pub fn normalize(combo: &str) -> String {
     format!("{}{}{}{}", if ctrl { "Ctrl+" } else { "" }, if alt { "Alt+" } else { "" }, if shift { "Shift+" } else { "" }, key)
 }
 
-/// Name for an unshifted GDK keyval, matching the names `normalize` produces.
-fn key_name(kv: gdk::Key) -> Option<String> {
-    use gdk::Key as K;
-    let named = match kv {
-        K::Page_Up | K::KP_Page_Up => "PageUp",
-        K::Page_Down | K::KP_Page_Down => "PageDown",
-        K::Home | K::KP_Home => "Home",
-        K::End | K::KP_End => "End",
-        K::Up | K::KP_Up => "Up",
-        K::Down | K::KP_Down => "Down",
-        K::Left | K::KP_Left => "Left",
-        K::Right | K::KP_Right => "Right",
-        K::space | K::KP_Space => "Space",
-        K::Return | K::KP_Enter | K::ISO_Enter => "Enter",
-        K::Escape => "Escape",
-        K::Tab | K::ISO_Left_Tab => "Tab",
-        K::BackSpace => "Backspace",
-        K::Delete | K::KP_Delete => "Delete",
-        K::Insert => "Insert",
-        K::equal | K::plus | K::KP_Add => "=",
-        K::minus | K::underscore | K::KP_Subtract => "-",
-        K::comma => ",",
-        K::period => ".",
-        K::slash | K::KP_Divide => "/",
-        K::backslash => "\\",
-        K::semicolon => ";",
-        K::apostrophe => "'",
-        K::grave => "`",
-        K::bracketleft => "[",
-        K::bracketright => "]",
-        K::Shift_L | K::Shift_R | K::Control_L | K::Control_R | K::Alt_L | K::Alt_R | K::Super_L | K::Super_R
-        | K::Meta_L | K::Meta_R | K::ISO_Level3_Shift | K::Caps_Lock => return None,
-        _ => "",
-    };
-    if !named.is_empty() {
-        return Some(named.to_string());
+/// Qt's modifier bits.
+pub const SHIFT: u32 = 0x0200_0000;
+pub const CTRL: u32 = 0x0400_0000;
+pub const ALT: u32 = 0x0800_0000;
+pub const META: u32 = 0x1000_0000;
+
+/// Name for a Qt::Key that is not a printable character.
+fn key_name(key: i32) -> Option<String> {
+    let k = key as u32;
+    if (0x0100_0030..0x0100_0053).contains(&k) {
+        return Some(format!("F{}", k - 0x0100_002f));
     }
-    let n = kv.name()?.to_string();
-    if let Some(f) = n.strip_prefix('F')
-        && f.parse::<u8>().is_ok() {
-            return Some(n);
+    Some(
+        match k {
+            0x0100_0000 => "Escape",
+            0x0100_0001 | 0x0100_0002 => "Tab",
+            0x0100_0003 => "Backspace",
+            0x0100_0004 | 0x0100_0005 => "Enter",
+            0x0100_0006 => "Insert",
+            0x0100_0007 => "Delete",
+            0x0100_0010 => "Home",
+            0x0100_0011 => "End",
+            0x0100_0012 => "Left",
+            0x0100_0013 => "Up",
+            0x0100_0014 => "Right",
+            0x0100_0015 => "Down",
+            0x0100_0016 => "PageUp",
+            0x0100_0017 => "PageDown",
+            0x20 => "Space",
+            _ => return None,
         }
-    if let Some(d) = n.strip_prefix("KP_")
-        && d.len() == 1 && d.chars().all(|c| c.is_ascii_digit()) {
-            return Some(d.to_string());
-        }
-    let ch = kv.to_unicode()?;
-    if ch.is_alphanumeric() {
-        return Some(ch.to_uppercase().collect());
-    }
-    Some(ch.to_string())
+        .to_string(),
+    )
 }
 
-/// Combo for a key press, or None for bare modifiers. `unshifted` is the level-0 keyval for the
-/// same physical key, so Ctrl+Shift+= works whatever character Shift produces.
-pub fn combo_from_event(kv: gdk::Key, unshifted: Option<gdk::Key>, state: gdk::ModifierType) -> Option<String> {
-    let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-    let alt = state.contains(gdk::ModifierType::ALT_MASK);
-    let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-    // Letters use the layout's own keyval; everything else uses the unshifted key.
-    let letter = kv.to_unicode().filter(|c| c.is_alphabetic());
-    let key = if let Some(c) = letter {
-        c.to_uppercase().collect()
-    } else {
-        key_name(unshifted.unwrap_or(kv)).or_else(|| key_name(kv))?
-    };
-    if key.is_empty() {
-        return None;
+/// What Shift makes of a symbol key on a US keyboard, and the key's own character.
+const SHIFTED: &[(char, char)] = &[
+    ('+', '='), ('_', '-'), ('?', '/'), ('<', ','), ('>', '.'), (':', ';'), ('"', '\''), ('~', '`'), ('{', '['), ('}', ']'), ('|', '\\'),
+    ('!', '1'), ('@', '2'), ('#', '3'), ('$', '4'), ('%', '5'), ('^', '6'), ('&', '7'), ('*', '8'), ('(', '9'), (')', '0'),
+];
+
+/// Combos a key press can mean, best first; empty for bare modifiers. Qt reports the character
+/// a key produced ("?"), not the key: undo Shift for US symbols, and drop Shift for a symbol
+/// that only another layout needs it for (German "/" is Shift+7).
+pub fn combos(key: i32, mods: u32) -> Vec<String> {
+    if mods & META != 0 {
+        return Vec::new();
     }
-    Some(format!("{}{}{}{}", if ctrl { "Ctrl+" } else { "" }, if alt { "Alt+" } else { "" }, if shift { "Shift+" } else { "" }, key))
+    let shift = mods & SHIFT != 0;
+    let make = |shift: bool, key: &str| {
+        format!("{}{}{}{key}", if mods & CTRL != 0 { "Ctrl+" } else { "" }, if mods & ALT != 0 { "Alt+" } else { "" }, if shift { "Shift+" } else { "" })
+    };
+    if let Some(n) = key_name(key) {
+        return vec![make(shift, &n)];
+    }
+    let Some(ch) = char::from_u32(key as u32).filter(|c| (*c as u32) > 0x20 && (*c as u32) < 0x0100_0000) else { return Vec::new() };
+    if ch.is_alphabetic() {
+        return vec![make(shift, &ch.to_uppercase().collect::<String>())];
+    }
+    match SHIFTED.iter().find(|(s, _)| *s == ch) {
+        // "+" typed without Shift (keypad, German layout) means the "=" key's zoom.
+        Some((_, plain)) if shift || ch == '+' => vec![make(shift, &plain.to_string())],
+        _ if shift => vec![make(false, &ch.to_string()), make(true, &ch.to_string())],
+        _ => vec![make(false, &ch.to_string())],
+    }
+}
+
+pub fn pretty(k: &str) -> String {
+    k.split('+')
+        .map(|p| match p {
+            "PageUp" => "PgUp",
+            "PageDown" => "PgDn",
+            "Up" => "↑",
+            "Down" => "↓",
+            "Left" => "←",
+            "Right" => "→",
+            "Escape" => "Esc",
+            p => p,
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 pub struct Keymap {
@@ -186,14 +196,18 @@ mod tests {
 
     #[test]
     fn events_map_to_combos() {
-        use gdk::ModifierType as M;
-        assert_eq!(combo_from_event(gdk::Key::o, None, M::CONTROL_MASK).unwrap(), "Ctrl+O");
-        assert_eq!(combo_from_event(gdk::Key::G, None, M::SHIFT_MASK).unwrap(), "Shift+G");
-        assert_eq!(combo_from_event(gdk::Key::plus, Some(gdk::Key::equal), M::CONTROL_MASK | M::SHIFT_MASK).unwrap(), "Ctrl+Shift+=");
-        assert_eq!(combo_from_event(gdk::Key::question, Some(gdk::Key::slash), M::CONTROL_MASK | M::SHIFT_MASK).unwrap(), "Ctrl+Shift+/");
-        assert_eq!(combo_from_event(gdk::Key::Page_Down, None, M::empty()).unwrap(), "PageDown");
-        assert_eq!(combo_from_event(gdk::Key::F11, None, M::empty()).unwrap(), "F11");
-        assert!(combo_from_event(gdk::Key::Control_L, None, M::CONTROL_MASK).is_none());
+        let one = |k: i32, m: u32| combos(k, m).into_iter().next().unwrap_or_default();
+        assert_eq!(one('O' as i32, CTRL), "Ctrl+O");
+        assert_eq!(one('G' as i32, SHIFT), "Shift+G");
+        assert_eq!(one('+' as i32, CTRL | SHIFT), "Ctrl+Shift+=");
+        assert_eq!(one('?' as i32, SHIFT), "Shift+/");
+        assert_eq!(one('/' as i32, 0), "/");
+        assert_eq!(one('/' as i32, SHIFT), "/"); // German Shift+7
+        assert_eq!(one(0x0100_0017, 0), "PageDown");
+        assert_eq!(one(0x0100_003a, 0), "F11");
+        assert_eq!(one(0x20, SHIFT), "Shift+Space");
+        assert!(combos(0x0100_0021, CTRL).is_empty()); // a bare Ctrl
+        assert!(combos('O' as i32, CTRL | META).is_empty());
     }
 
     #[test]

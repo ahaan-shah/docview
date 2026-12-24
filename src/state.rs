@@ -20,7 +20,21 @@ pub struct Position {
     pub continuous: bool,
     #[serde(default)]
     pub rotation: u32,
+    /// Pages in the document, to show how far along it is.
+    #[serde(default)]
+    pub pages: usize,
     /// Seconds since the epoch, used to drop the oldest entries.
+    pub at: u64,
+}
+
+/// Where a web page was left.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct WebPlace {
+    pub y: f64,
+    pub zoom: f64,
+    /// How far down the page that is (0..1).
+    #[serde(default)]
+    pub progress: f64,
     pub at: u64,
 }
 
@@ -29,6 +43,10 @@ pub struct Position {
 pub struct State {
     pub recent: Vec<PathBuf>,
     pub positions: BTreeMap<String, Position>,
+    pub web: BTreeMap<String, WebPlace>,
+    pub sidebar: bool,
+    /// What pages stored under WebKitGTK (docview 0.1) was copied over.
+    pub web_imported: bool,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -64,17 +82,28 @@ impl State {
     pub fn set_position(&mut self, file: &Path, mut pos: Position) {
         pos.at = now();
         self.positions.insert(file.to_string_lossy().into_owned(), pos);
-        if self.positions.len() > MAX_POSITIONS {
-            let mut by_age: Vec<(String, u64)> = self.positions.iter().map(|(k, v)| (k.clone(), v.at)).collect();
-            by_age.sort_by_key(|e| e.1);
-            for (k, _) in by_age.into_iter().take(self.positions.len() - MAX_POSITIONS) {
-                self.positions.remove(&k);
-            }
-        }
+        drop_oldest(&mut self.positions, |p| p.at);
+    }
+
+    pub fn set_web_place(&mut self, file: &Path, mut place: WebPlace) {
+        place.at = now();
+        self.web.insert(file.to_string_lossy().into_owned(), place);
+        drop_oldest(&mut self.web, |p| p.at);
+    }
+
+    pub fn web_place(&self, file: &Path) -> Option<&WebPlace> {
+        self.web.get(file.to_string_lossy().as_ref())
     }
 
     pub fn position(&self, file: &Path) -> Option<&Position> {
         self.positions.get(file.to_string_lossy().as_ref())
+    }
+}
+
+fn drop_oldest<T>(map: &mut BTreeMap<String, T>, at: impl Fn(&T) -> u64) {
+    while map.len() > MAX_POSITIONS {
+        let Some(k) = map.iter().min_by_key(|(_, v)| at(v)).map(|(k, _)| k.clone()) else { return };
+        map.remove(&k);
     }
 }
 
@@ -99,7 +128,7 @@ mod tests {
     use super::*;
 
     fn pos(page: usize) -> Position {
-        Position { page, offset: 0.0, zoom: None, fit: "width".into(), dual: false, continuous: true, rotation: 0, at: 0 }
+        Position { page, offset: 0.0, zoom: None, fit: "width".into(), dual: false, continuous: true, rotation: 0, pages: 0, at: 0 }
     }
 
     #[test]

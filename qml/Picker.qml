@@ -8,10 +8,8 @@ Panel {
     // Labels line up, whether or not their row has an icon.
     property bool iconed: false
 
-    function fill(d, w, h) {
+    function fill(d) {
         iconed = d.items.some(i => i.icon || i.dot);
-        maxWidth = w;
-        maxHeight = h;
         input.hint = d.hint;
         input.text = "";
         list.model = d.items;

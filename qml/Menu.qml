@@ -7,8 +7,7 @@ Panel {
     width: 268
     height: Math.min(col.height + 16, maxHeight - 40)
 
-    function fill(d, w, h) {
-        maxHeight = h;
+    function fill(d) {
         rows = d.rows;
         at = -1;
     }

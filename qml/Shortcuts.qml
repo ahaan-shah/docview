@@ -7,9 +7,7 @@ Panel {
     width: Math.min(columns === 2 ? 860 : 440, maxWidth)
     height: maxHeight * 0.92
 
-    function fill(d, w, h) {
-        maxWidth = w;
-        maxHeight = h;
+    function fill(d) {
         note.text = d.note;
         sections = d.sections;
     }

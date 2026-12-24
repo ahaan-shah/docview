@@ -6,9 +6,7 @@ Panel {
     width: Math.min(520, maxWidth)
     height: Math.min(col.height + 78, maxHeight)
 
-    function fill(data, w, h) {
-        maxWidth = w;
-        maxHeight = h;
+    function fill(data) {
         d = data;
         first.forceActiveFocus();
     }
@@ -99,7 +97,7 @@ Panel {
             Switch { label: "Top bar"; key: "topbar" }
             Switch { label: "Continue where I left off"; key: "restore" }
             Choice { label: "Colors"; key: "mode"; options: [{ label: "System", value: "system" }, { label: "Light", value: "light" }, { label: "Dark", value: "dark" }] }
-            Choice { label: "New documents open at"; key: "fit"; options: [{ label: "Fit width", value: "width" }, { label: "Fit page", value: "page" }, { label: "100%", value: "none" }] }
+            Choice { label: "Default zoom"; key: "fit"; options: [{ label: "Fit width", value: "width" }, { label: "Fit page", value: "page" }, { label: "100%", value: "none" }] }
             Row_ {
                 label: "Highlight color"
                 onStep: dir => {

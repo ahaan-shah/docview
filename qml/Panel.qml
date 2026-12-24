@@ -1,6 +1,6 @@
 import QtQuick
 
-// The box a dialog sits in. `fill(data, maxWidth, maxHeight)` gives it its content.
+// The box a dialog sits in. `fill(data)` gives it its content; Modal.qml sets the largest size.
 FocusScope {
     id: panel
     property int maxWidth: 400

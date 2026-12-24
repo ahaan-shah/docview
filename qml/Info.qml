@@ -6,9 +6,7 @@ Panel {
     height: Math.min(col.height + 70, maxHeight)
     property var rows: []
 
-    function fill(d, w, h) {
-        maxWidth = w;
-        maxHeight = h;
+    function fill(d) {
         title.text = d.title;
         rows = d.rows;
     }

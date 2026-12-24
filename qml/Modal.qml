@@ -48,15 +48,18 @@ Item {
             }
         }
         onLoaded: {
-            item.fill(modal.data_, modal.width - 24, modal.height - 24);
+            // Bound, not set: a dialog can open before the window has its size.
+            item.maxWidth = Qt.binding(() => modal.width - 24);
+            item.maxHeight = Qt.binding(() => modal.height - 24);
+            item.fill(modal.data_);
             item.forceActiveFocus();
             appear.restart();
         }
         NumberAnimation { id: appear; target: panel; property: "opacity"; from: 0; to: 1; duration: 130; easing.type: Easing.OutCubic }
     }
     // Another dialog of the same kind (a picker opened from the palette): fill it again.
-    onData_Changed: if (panel.item && panel.status === Loader.Ready && kind) {
-        panel.item.fill(data_, width - 24, height - 24);
+    onData_Changed: if (panel.item && panel.status === Loader.Ready && data_.kind) {
+        panel.item.fill(data_);
         panel.item.forceActiveFocus();
     }
 }

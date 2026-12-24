@@ -52,6 +52,11 @@ fn applies(id: &str, kind: Kind) -> bool {
 
 const WEB_ZOOMS: &[f64] = &[0.3, 0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
 
+/// Colors most people could not tell apart.
+fn near(a: Rgb, b: Rgb) -> bool {
+    (0..3).map(|i| a[i].abs_diff(b[i]) as u32).sum::<u32>() <= 36
+}
+
 /// Highlight colors on offer: the theme's own (pywal slots follow the wallpaper), then what
 /// highlighter pens come in.
 const HL_COLORS: &[&str] = &["color3", "accent", "#ffe45c", "#a8e88a", "#8fd0ff", "#ffb0d0", "#ffbe7d"];
@@ -527,7 +532,8 @@ impl App {
         for slot in own.into_iter().chain(HL_COLORS.iter().copied()) {
             let Some(rgb) = self.pal.marker(slot) else { continue };
             let current = slot == chosen;
-            if seen.contains(&rgb) && !current {
+            // Two dots that look the same help nobody.
+            if seen.iter().any(|s| near(*s, rgb)) && !current {
                 continue;
             }
             seen.push(rgb);

@@ -29,11 +29,10 @@
 #include <QQmlContext>
 #include <QQmlPropertyMap>
 #include <QQuickAsyncImageProvider>
-#include <QQuickGraphicsConfiguration>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QSGImageNode>
-#include <QSGVertexColorMaterial>
+#include <QSGRectangleNode>
 #include <QScreen>
 #include <QStyleHints>
 #include <QTimer>
@@ -274,45 +273,54 @@ static constexpr double kMinFlick = 60.0;    // px/s
 
 // ------------------------------------------------------------------ page view
 
-/// Draws the pages: what Rust's `App::frame` says, as scene graph nodes.
-class PageNode : public QSGNode {
+/// Draws the pages: what Rust's `App::frame` says, as scene graph nodes. The groups are transform
+/// nodes that do nothing: Qt's software renderer loses position and clipping under plain nodes,
+/// and draws only the ready-made rectangle and image nodes.
+class PageNode : public QSGTransformNode {
 public:
-    PageNode() {
-        for (auto *n : {&under, &over}) {
-            n->setMaterial(new QSGVertexColorMaterial);
-            n->setGeometry(new QSGGeometry(QSGGeometry::defaultAttributes_ColoredPoint2D(), 0));
-            n->geometry()->setDrawingMode(QSGGeometry::DrawTriangles);
-            n->setFlags(QSGNode::OwnsMaterial | QSGNode::OwnsGeometry);
-            n->setFlag(QSGNode::OwnedByParent, false);
+    /// Plain colored rectangles.
+    struct Fills : QSGTransformNode {
+        std::vector<QSGRectangleNode *> rects;
+        ~Fills() override {
+            removeAllChildNodes();
+            qDeleteAll(rects);
         }
-        tiles.setFlag(QSGNode::OwnedByParent, false);
-        appendChildNode(&under);
-        appendChildNode(&tiles);
-        appendChildNode(&over);
+        void show(QQuickWindow *w, const rust::Vec<Fill> &fills) {
+            while (rects.size() > fills.size()) {
+                removeChildNode(rects.back());
+                delete rects.back();
+                rects.pop_back();
+            }
+            while (rects.size() < fills.size()) {
+                rects.push_back(w->createRectangleNode());
+                rects.back()->setFlag(QSGNode::OwnedByParent, false);
+                appendChildNode(rects.back());
+            }
+            for (size_t i = 0; i < rects.size(); i++) {
+                const Fill &f = fills[i];
+                const QRectF r(f.x, f.y, f.w, f.h);
+                if (rects[i]->rect() != r)
+                    rects[i]->setRect(r);
+                if (const QColor c = QColor::fromRgba(f.color); rects[i]->color() != c)
+                    rects[i]->setColor(c);
+            }
+        }
+    };
+    PageNode() {
+        for (QSGNode *n : {static_cast<QSGNode *>(&under), static_cast<QSGNode *>(&tiles), static_cast<QSGNode *>(&over)}) {
+            n->setFlag(QSGNode::OwnedByParent, false);
+            appendChildNode(n);
+        }
     }
     ~PageNode() override {
         removeAllChildNodes();
+        tiles.removeAllChildNodes();
         qDeleteAll(images);
         for (auto &[id, t] : textures)
             delete t;
     }
-    static void fill(QSGGeometryNode &n, const rust::Vec<Fill> &fills) {
-        auto *g = n.geometry();
-        if (g->vertexCount() != int(fills.size()) * 6)
-            g->allocate(int(fills.size()) * 6);
-        auto *v = g->vertexDataAsColoredPoint2D();
-        for (const Fill &f : fills) {
-            const uint a = f.color >> 24;
-            const auto ch = [&](int s) { return uchar(((f.color >> s) & 255) * a / 255); };
-            const uchar r = ch(16), gr = ch(8), b = ch(0);
-            const float x1 = f.x + f.w, y1 = f.y + f.h;
-            for (auto [x, y] : {std::pair{f.x, f.y}, {x1, f.y}, {f.x, y1}, {f.x, y1}, {x1, f.y}, {x1, y1}})
-                (v++)->set(x, y, r, gr, b, uchar(a));
-        }
-        n.markDirty(QSGNode::DirtyGeometry);
-    }
-    QSGGeometryNode under, over;
-    QSGNode tiles;
+    Fills under, over;
+    QSGTransformNode tiles;
     std::vector<QSGImageNode *> images;
     std::unordered_map<uint64_t, QSGTexture *> textures;
 };
@@ -462,8 +470,8 @@ protected:
                 n->textures[id] = window()->createTextureFromImage(img, QQuickWindow::TextureIsOpaque);
         }
         adds.clear();
-        PageNode::fill(n->under, frame.under);
-        PageNode::fill(n->over, frame.over);
+        n->under.show(window(), frame.under);
+        n->over.show(window(), frame.over);
         size_t used = 0;
         for (const Quad &q : frame.quads) {
             const auto t = n->textures.find(q.id);

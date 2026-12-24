@@ -1017,6 +1017,10 @@ std::int32_t run_shell(rust::Box<App> app) {
             win->resize(wh[0].toInt(), wh[1].toInt());
         s.attach(win);
         win->show();
+        // Everything Qt needs from its plugin folders is loaded by now. Later it would only look
+        // there for image formats: checking the clipboard, at every start, loads all that are
+        // installed (HEIF, AVIF, video codecs), 20 MB that docview has no use for.
+        QCoreApplication::setLibraryPaths({});
         if (debug_on()) {
             fprintf(stderr, "window after %lld ms\n", t.elapsed());
             QObject::connect(win, &QQuickWindow::frameSwapped, &s, [&t] { fprintf(stderr, "first frame after %lld ms\n", t.elapsed()); }, Qt::SingleShotConnection);

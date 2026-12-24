@@ -2,7 +2,7 @@
 Type=Application
 Name=docview
 GenericName=Document Viewer
-Comment=Minimal, low-memory PDF and web page viewer
+Comment=Fast, low-memory PDF and web page viewer
 Exec=docview %f
 Icon=docview
 Terminal=false

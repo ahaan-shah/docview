@@ -21,6 +21,8 @@
 #include <QGuiApplication>
 #include <QJsonDocument>
 #include <QLibrary>
+#include <QQuickGraphicsConfiguration>
+#include <QSGRendererInterface>
 #include <QPainter>
 #include <QPainterPath>
 #include <QQmlApplicationEngine>
@@ -178,6 +180,7 @@ public:
     void drain();
     void load();
     void attach(QQuickWindow *w);
+    void noPlugins();
     void requestThumb(ThumbResponse *r);
     void dropThumb(quint64 id);
     bool eventFilter(QObject *, QEvent *e) override;
@@ -185,6 +188,8 @@ public:
     rust::Box<App> core;
     QQmlPropertyMap ui, pal, tips;
     QQuickWindow *win = nullptr;
+    /// Qt's plugin folders, once `noPlugins` has taken them away.
+    QStringList plugins;
     PageView *view = nullptr;
     std::atomic<bool> pumping{false};
 
@@ -715,14 +720,34 @@ void Shell::rewatch() {
 /// Load Qt WebEngine now. docview does not link to it: PDFs never pay for it, and it is not
 /// needed to install docview.
 void Shell::startEngine(const QVariantMap &m) {
-    qputenv("QTWEBENGINE_CHROMIUM_FLAGS", m[QStringLiteral("flags")].toString().toUtf8());
+    QByteArray flags = m[QStringLiteral("flags")].toString().toUtf8();
+    // Pages drawn with Vulkan, like the window, instead of through a second (OpenGL) driver: 20 MB
+    // less memory and 260 MB less graphics memory.
+    if (QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan)
+        flags += " --use-gl=angle --use-angle=vulkan";
+    // DOCVIEW_WEB_FLAGS: more Chromium flags, to try things out.
+    qputenv("QTWEBENGINE_CHROMIUM_FLAGS", flags + ' ' + qgetenv("DOCVIEW_WEB_FLAGS"));
     ui.insert(QStringLiteral("webImport"), m[QStringLiteral("import")]);
+    // Chromium's start needs a Wayland plugin (without it pages stay blank); see noPlugins.
+    if (!plugins.isEmpty()) {
+        QCoreApplication::setLibraryPaths(plugins);
+        QTimer::singleShot(4000, this, &Shell::noPlugins);
+    }
     QLibrary lib(QStringLiteral("Qt6WebEngineQuick"), 6);
     const auto init = lib.load() ? reinterpret_cast<void (*)()>(lib.resolve("_ZN16QtWebEngineQuick10initializeEv")) : nullptr;
     if (init)
         init();
     else
         QMetaObject::invokeMethod(this, [this] { run(QStringLiteral("web-missing")); }, Qt::QueuedConnection);
+}
+
+/// Everything Qt needs from its plugin folders is loaded once the window is up. Later it would
+/// only look there for image formats: checking the clipboard, at every start, loads all that are
+/// installed (HEIF, AVIF, video codecs), 20 MB that docview has no use for.
+void Shell::noPlugins() {
+    if (plugins.isEmpty())
+        plugins = QCoreApplication::libraryPaths();
+    QCoreApplication::setLibraryPaths({});
 }
 
 int Shell::focusKind() const {
@@ -1016,11 +1041,13 @@ std::int32_t run_shell(rust::Box<App> app) {
         if (const QStringList wh = qEnvironmentVariable("DOCVIEW_SIZE").split(QLatin1Char('x')); wh.size() == 2)
             win->resize(wh[0].toInt(), wh[1].toInt());
         s.attach(win);
+        // Chromium hands its pages over as dma-bufs. The device is made now, before anyone knows
+        // whether a web page will be opened, so ask for what that takes (pages stay blank without).
+        QQuickGraphicsConfiguration gpu = win->graphicsConfiguration();
+        gpu.setDeviceExtensions({"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier"});
+        win->setGraphicsConfiguration(gpu);
         win->show();
-        // Everything Qt needs from its plugin folders is loaded by now. Later it would only look
-        // there for image formats: checking the clipboard, at every start, loads all that are
-        // installed (HEIF, AVIF, video codecs), 20 MB that docview has no use for.
-        QCoreApplication::setLibraryPaths({});
+        s.noPlugins();
         if (debug_on()) {
             fprintf(stderr, "window after %lld ms\n", t.elapsed());
             QObject::connect(win, &QQuickWindow::frameSwapped, &s, [&t] { fprintf(stderr, "first frame after %lld ms\n", t.elapsed()); }, Qt::SingleShotConnection);

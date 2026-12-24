@@ -16,12 +16,13 @@ jobs:
   build:
     name: build (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
+    container: debian:13
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Ubuntu 24.04 sets the baseline (glibc 2.39, GTK 4.14), so the binaries run on
-          # current Arch, Fedora, Debian 13 and Ubuntu 24.04+.
+          # Built inside Debian 13, which sets the baseline (glibc 2.41, Qt 6.8): the binaries
+          # run on Debian 13, Ubuntu 25.04+, Fedora 42+, current Arch and anything newer.
           - os: ubuntu-24.04
             arch: x86_64
           # A native arm64 runner, so the system libraries need no cross sysroot.
@@ -34,12 +35,13 @@ jobs:
             refs/tags/v[0-9]*) ;;
             *) echo "Run this on a version tag: gh workflow run release.yml --ref vX.Y.Z"; exit 1 ;;
           esac
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - name: System libraries
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libpoppler-glib-dev
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git g++ pkg-config \
+            qt6-base-dev qt6-declarative-dev libpoppler-glib-dev libpango1.0-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       # No compiler cache: published binaries never build from outputs restored from a cache.
       - run: cargo test --release --locked
       - run: cargo build --release --locked

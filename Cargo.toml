@@ -35,9 +35,9 @@ cairo-rs = { version = "0.22", features = ["pdf", "v1_18"] }
 [package.metadata.deb]
 maintainer = "Ahaan Shah"
 section = "graphics"
-depends = "libgtk-4-1 (>= 4.12), libpoppler-glib8"
-recommends = "libwebkitgtk-6.0-4"
-extended-description = "Minimal PDF viewer with tiled background rendering, text selection, highlights saved into the PDF, search, dual and continuous layouts, night mode and full keyboard control. Follows your pywal palette."
+depends = "libqt6quick6 (>= 6.8), libqt6dbus6, qml6-module-qtquick, qt6-wayland, libpoppler-glib8"
+recommends = "libqt6webenginequick6 (>= 6.9), qml6-module-qtwebengine"
+extended-description = "PDF and web page viewer with tiled background rendering, text selection, highlights saved into the PDF, search, dual and continuous layouts, night mode and full keyboard control. Follows your pywal palette."
 assets = [
   ["target/release/docview", "usr/bin/", "755"],
   ["packaging/docview.desktop", "usr/share/applications/", "644"],
@@ -51,7 +51,9 @@ assets = [
   { source = "logos/pdf-viewer-blue.svg", dest = "/usr/share/icons/hicolor/scalable/apps/docview.svg", mode = "644" },
 ]
 [package.metadata.generate-rpm.requires]
-gtk4 = ">= 4.12"
+qt6-qtbase-gui = ">= 6.8"
+qt6-qtdeclarative = ">= 6.8"
+qt6-qtwayland = "*"
 poppler-glib = "*"
 [package.metadata.generate-rpm.recommends]
-"webkitgtk6.0" = "*"
+qt6-qtwebengine = "*"

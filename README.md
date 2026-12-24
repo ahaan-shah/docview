@@ -6,7 +6,7 @@
 
 **A small, fast PDF and web page viewer for Linux that stays out of your way.**
 
-Pages in the middle, two thin bars, and every action one key away. It renders
+Pages in the middle, one bar, a sidebar when you want it, and every action one key away. It renders
 in the background, keeps a small, capped cache, and uses no CPU while you read.
 
 [Install](#install) · [Features](#features) · [Keyboard](#keyboard) · [Settings](#settings) · [Your data](#your-data) · [Building](#building-from-source)
@@ -15,10 +15,10 @@ in the background, keeps a small, capped cache, and uses no CPU while you read.
 
 </div>
 
-docview is built with Rust, [GTK 4](https://gtk.org) and
+docview is built with Rust, [Qt 6](https://www.qt.io) and
 [poppler](https://poppler.freedesktop.org), the same PDF engine GNOME's
-Papers uses. Web pages are shown with [WebKitGTK](https://webkitgtk.org), the
-engine behind GNOME Web. It is part of the same family as
+Papers uses. Web pages are shown with
+[Qt WebEngine](https://doc.qt.io/qt-6/qtwebengine-overview.html), Chromium's engine. It is part of the same family as
 [allwrite](https://github.com/ahaan-shah/allwrite): the same look, the same
 command palette and shortcut sheet, and it follows your
 [pywal](https://github.com/dylanaraps/pywal) colours live. It was made for
@@ -30,7 +30,7 @@ Hyprland, and runs on any Linux desktop.
 - Continuous scrolling or one page at a time, single pages or two-page spreads (with the cover on its own, like a book).
 - Fit width, fit page, or any zoom from 10% to 800%: `Ctrl` + wheel and pinch zoom around the pointer.
 - Night mode recolours pages with your theme's background and text colours, and keeps figures recognisable.
-- Rotate pages, presentation mode (`F5`), focus mode that hides the bars, and fullscreen.
+- Rotate pages, presentation mode (`F5`), focus mode that hides everything but the page, and fullscreen.
 - docview remembers where you were in every document, and its zoom, layout and rotation.
 
 <img src="docs/screenshots/dual-night.png" alt="Two pages side by side in night mode" width="900">
@@ -38,22 +38,22 @@ Hyprland, and runs on any Linux desktop.
 **Text.**
 - Select by dragging, double-click a word, triple-click a line, `Shift`-click to extend. Selections can span pages, and are also put on the primary selection for middle-click paste.
 - Find (`Ctrl F`) searches the whole document on a background thread, shows every match, and counts them as it goes.
-- Highlights (`Ctrl H`) are saved into the PDF itself, so every other viewer sees them. With nothing selected, `Ctrl H` highlights the current search match, so you can highlight without touching the mouse. Remove with `Delete`, undo and redo with `Ctrl Z` / `Ctrl Shift Z`, and jump between them with `Ctrl Shift H`. Right-click the highlight button to pick its color; a left click uses the last one.
+- Highlights (`Ctrl H`) are saved into the PDF itself, so every other viewer sees them. With nothing selected, `Ctrl H` highlights the current search match, so you can highlight without touching the mouse. Select text and a small bar offers the marker colors and copy. Remove with `Delete`, undo and redo with `Ctrl Z` / `Ctrl Shift Z`, and jump between them with `Ctrl Shift H`.
 
 **Getting around.**
+- The sidebar (`F9` or `S`) has the contents, page thumbnails and your highlights.
+- The start screen shows your recent documents with their covers.
 - Type a page number or label (`iv`, `12`) in the top bar, or press `Ctrl G`.
 - Go to any section of the outline (`Ctrl Shift O`) or any link on the page (`Ctrl Shift L`) from a searchable list.
 - Links work, with back and forward (`Alt ←` / `Alt →`) like a browser.
 
-**Web pages too.** Open an `.html` file and docview shows it with WebKit, the
-engine behind GNOME Web. The top bar switches to what a page needs:
+**Web pages too.** Open an `.html` file and docview shows it with Chromium's
+engine (Qt WebEngine), scrolled on the GPU. It has the same bar, sidebar and shortcuts as a PDF:
 
-- Back and forward through the page's links.
-- Zoom (`Ctrl =` / `Ctrl -`, or `Ctrl` + wheel).
-- Night mode (`Ctrl Shift N`).
-- Find (`Ctrl F`).
-- Reload (`Ctrl R`).
-- Open in your browser (`Ctrl Shift B`).
+- The sidebar lists the page's headings and follows where you are.
+- Find (`Ctrl F`), zoom, night mode (`Ctrl Shift N`), back and forward.
+- Reload (`Ctrl R`), and open in your browser (`Ctrl Shift B`).
+- docview remembers your place in every page, and what the page itself saved (quiz progress, a theme choice).
 
 The page gets plain keys, so scrolling and typing into forms work as in a
 browser. Edit the file and the page reloads.
@@ -62,14 +62,10 @@ docview only opens web pages saved on your computer, and keeps them offline:
 - Pages can't use the network. Remote images, scripts, fonts and requests are blocked, so a page can't download anything or send anything out.
 - Links to websites, and `docview https://…`, open in your normal browser.
 - Requests for your location, camera, microphone or notifications are always refused.
-- Features a document doesn't need are off: WebRTC, WebGL, web audio, DRM and pop-ups.
-- Each page runs in WebKit's own sandboxed process.
+- WebGL and pop-ups are off.
 
-WebKit is loaded only when you open a page. Reading PDFs never pays for it, and
-it closes again when you go back to a PDF. A page costs about 200 MB across
-docview and WebKit's processes, like a browser tab. This needs WebKitGTK 6:
-`webkitgtk-6.0` on Arch, `libwebkitgtk-6.0-4` on Debian and Ubuntu,
-`webkitgtk6.0` on Fedora. Without it, PDFs work as before.
+Chromium's engine is loaded only when you open a page. Reading PDFs never pays for it.
+This needs Qt WebEngine 6.9 or newer; without it, PDFs work as before.
 
 **Every action in one place.** All actions live in a single command
 registry, so the top bar buttons, keyboard shortcuts and the command palette
@@ -116,16 +112,16 @@ download against the release's `checksums.txt`.
 - To install a specific version, set `DOCVIEW_VERSION=0.1.0` first.
 - To uninstall, use `sh -s -- --uninstall` in place of `sh`. Your settings are kept.
 
-docview needs **GTK 4** and **poppler-glib**, which most desktops already have:
+docview needs **Qt 6.8 or newer** and **poppler-glib**: current Arch, Fedora 42+, Debian 13+ or Ubuntu 25.04+.
 
 | Distribution | Packages |
 |---|---|
-| Arch | `gtk4 poppler-glib` |
-| Debian / Ubuntu | `libgtk-4-1 libpoppler-glib8` |
-| Fedora | `gtk4 poppler-glib` |
+| Arch | `qt6-declarative poppler-glib` |
+| Debian / Ubuntu | `qml6-module-qtquick qt6-wayland libpoppler-glib8` |
+| Fedora | `qt6-qtdeclarative qt6-qtwayland poppler-glib` |
 
 Optional:
-- WebKitGTK 6 to open HTML files: `webkitgtk-6.0` on Arch, `libwebkitgtk-6.0-4` on Debian and Ubuntu, `webkitgtk6.0` on Fedora. The `.deb` and `.rpm` packages recommend it.
+- Qt WebEngine 6.9 or newer to open HTML files: `qt6-webengine` on Arch, `qml6-module-qtwebengine` on Debian and Ubuntu, `qt6-qtwebengine` on Fedora. (Debian 13 has 6.8: PDFs only there.) The `.deb` and `.rpm` packages recommend it.
 - `python-pywal` (or `pywal16`) for live colours.
 
 ### Debian, Ubuntu and Fedora packages
@@ -166,7 +162,8 @@ cd docview/packaging && makepkg -si
 | `C` · `D` · `Shift D` | Continuous · dual pages · cover page |
 | `I` / `Ctrl Shift N` | Night mode |
 | `Ctrl Shift T` | Color mode: system (pywal), light, dark |
-| `Ctrl B` | Show or hide the top bar |
+| `F9` or `S` · `Ctrl B` | Sidebar · top bar |
+| `F10` | Menu |
 | `R` · `Shift R` | Rotate clockwise · counterclockwise |
 | `F5` · `F11` · `Ctrl Shift F` | Presentation · fullscreen · focus mode |
 | `Ctrl F` or `/` · `F3` / `Shift F3` | Find · next / previous match |
@@ -246,9 +243,9 @@ document in `~/.local/state/docview/state.json`.
 
 ## Building from source
 
-You need Rust (stable) and the GTK 4 and poppler-glib development files
-(Arch: `gtk4 poppler-glib`; Debian / Ubuntu: `libgtk-4-dev libpoppler-glib-dev`;
-Fedora: `gtk4-devel poppler-glib-devel`). WebKitGTK isn't needed to build:
+You need Rust (stable) and the Qt 6 and poppler-glib development files
+(Arch: `qt6-declarative poppler-glib`; Debian / Ubuntu: `g++ qt6-base-dev qt6-declarative-dev libpoppler-glib-dev`;
+Fedora: `gcc-c++ qt6-qtdeclarative-devel poppler-glib-devel`). Qt WebEngine isn't needed to build:
 docview loads it at run time, the first time a web page is opened.
 
 ```bash

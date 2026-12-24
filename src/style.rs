@@ -97,6 +97,14 @@ impl Palette {
         }
     }
 
+    /// The color a highlight setting stands for. Theme colors are made as light as marker
+    /// ink, keeping their hue: highlights multiply with the page, so a dark one would hide the
+    /// text. An explicit #rrggbb is taken as it is.
+    pub fn marker(&self, key: &str) -> Option<Rgb> {
+        let c = self.resolve(key)?;
+        Some(if key.starts_with('#') { c } else { marker_ink(c) })
+    }
+
     /// Colors for the interface, by name. filefinder's layering: the window is the plain
     /// background, cards stand a step off it, popovers a step more; every share is mixed
     /// opaque so layers never add up.
@@ -133,14 +141,13 @@ pub fn hex(c: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
-/// A plain name for a color from its hue ("Orange"), for theme slots whose color varies.
-pub fn color_name(c: Rgb) -> &'static str {
-    let [r, g, b] = [c[0] as f64 / 255.0, c[1] as f64 / 255.0, c[2] as f64 / 255.0];
+/// Hue (0..360), saturation and lightness (0..1).
+fn hsl(c: Rgb) -> (f64, f64, f64) {
+    let [r, g, b] = c.map(|v| v as f64 / 255.0);
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
     let (l, d) = ((max + min) / 2.0, max - min);
-    let sat = if d == 0.0 { 0.0 } else { d / (1.0 - (2.0 * l - 1.0).abs()) };
-    if sat < 0.18 || d < 0.08 {
-        return if l > 0.8 { "White" } else if l < 0.2 { "Black" } else { "Gray" };
+    if d == 0.0 {
+        return (0.0, 0.0, l);
     }
     let h = if max == r {
         60.0 * (((g - b) / d).rem_euclid(6.0))
@@ -149,6 +156,28 @@ pub fn color_name(c: Rgb) -> &'static str {
     } else {
         60.0 * ((r - g) / d + 4.0)
     };
+    (h, d / (1.0 - (2.0 * l - 1.0).abs()), l)
+}
+
+fn from_hsl(h: f64, s: f64, l: f64) -> Rgb {
+    let a = s * l.min(1.0 - l);
+    [0.0, 8.0, 4.0].map(|n: f64| {
+        let k = (n + h / 30.0) % 12.0;
+        ((l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)) * 255.0).round() as u8
+    })
+}
+
+fn marker_ink(c: Rgb) -> Rgb {
+    let (h, s, l) = hsl(c);
+    from_hsl(h, if s < 0.1 { s } else { s.max(0.6) }, l.max(0.76))
+}
+
+/// A plain name for a color from its hue ("Orange"), for theme slots whose color varies.
+pub fn color_name(c: Rgb) -> &'static str {
+    let (h, sat, l) = hsl(c);
+    if sat < 0.18 {
+        return if l > 0.8 { "White" } else if l < 0.2 { "Black" } else { "Gray" };
+    }
     match h {
         h if h < 15.0 => "Red",
         h if h < 45.0 => "Orange",
@@ -159,5 +188,26 @@ pub fn color_name(c: Rgb) -> &'static str {
         h if h < 290.0 => "Purple",
         h if h < 335.0 => "Pink",
         _ => "Red",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hsl_round_trips() {
+        for c in [[86, 113, 154], [224, 175, 104], [0, 0, 0], [255, 0, 128], [200, 200, 200]] {
+            let (h, s, l) = hsl(c);
+            let back = from_hsl(h, s, l);
+            assert!(c.iter().zip(back).all(|(a, b)| a.abs_diff(b) <= 1), "{c:?} {back:?}");
+        }
+    }
+
+    #[test]
+    fn text_stays_readable_under_marker_ink() {
+        for c in [[86, 113, 154], [92, 90, 110], [40, 10, 10], [224, 175, 104]] {
+            assert!(contrast(marker_ink(c), [0, 0, 0]) > 7.0, "{c:?}");
+        }
     }
 }

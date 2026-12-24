@@ -52,9 +52,9 @@ fn applies(id: &str, kind: Kind) -> bool {
 
 const WEB_ZOOMS: &[f64] = &[0.3, 0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
 
-/// Theme slots offered as highlight colors. Names come from the actual color
-/// (`style::color_name`): pywal slots follow the wallpaper.
-const HL_COLORS: &[&str] = &["color1", "color2", "color3", "color4", "color5", "color6", "accent"];
+/// Highlight colors on offer: the theme's own (pywal slots follow the wallpaper), then what
+/// highlighter pens come in.
+const HL_COLORS: &[&str] = &["color3", "accent", "#ffe45c", "#a8e88a", "#8fd0ff", "#ffb0d0", "#ffbe7d"];
 
 /// Where the keyboard focus is, as the Qt side reports it.
 mod focus {
@@ -521,9 +521,12 @@ impl App {
     fn swatches(&self) -> Value {
         let mut seen: Vec<Rgb> = Vec::new();
         let mut out = Vec::new();
-        for slot in HL_COLORS {
-            let rgb = self.pal.resolve(slot).unwrap_or(self.pal.c[3]);
-            let current = *slot == self.cfg.app.highlight;
+        // A color picked in the config file is on offer too.
+        let chosen = self.cfg.app.highlight.as_str();
+        let own = (!HL_COLORS.contains(&chosen)).then_some(chosen);
+        for slot in own.into_iter().chain(HL_COLORS.iter().copied()) {
+            let Some(rgb) = self.pal.marker(slot) else { continue };
+            let current = slot == chosen;
             if seen.contains(&rgb) && !current {
                 continue;
             }
@@ -537,7 +540,7 @@ impl App {
         let p = &self.pal;
         let colors = Colors { page_edge: style::mix(p.bg, p.fg, 0.14), accent: p.accent, find: p.c[3] };
         let recolor = self.cfg.view.night.then_some(Recolor { bg: p.bg, fg: p.fg });
-        let rgb = p.resolve(&self.cfg.app.highlight).unwrap_or(p.c[3]);
+        let rgb = p.marker(&self.cfg.app.highlight).or_else(|| p.marker("color3")).unwrap_or(p.c[3]);
         self.view.set_colors(colors, recolor);
         self.view.set_highlight_color((rgb[0], rgb[1], rgb[2]));
         self.thumb_gen += 1;
@@ -1464,7 +1467,7 @@ impl App {
             }
             "color" => {
                 // From the selection's popup: highlight in this color, and remember it.
-                if let Some(c) = self.pal.resolve(arg) {
+                if let Some(c) = self.pal.marker(arg) {
                     let recolor = self.view.picked_color().is_some();
                     self.view.highlight(Some((c[0], c[1], c[2])));
                     if !recolor && self.cfg.app.highlight != arg {

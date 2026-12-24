@@ -8,7 +8,7 @@ Rectangle {
     property string arg
     property string tip
     property bool on: false
-    property int size: 32
+    property int size: 34
     property int glyph: 18
     signal clicked
 

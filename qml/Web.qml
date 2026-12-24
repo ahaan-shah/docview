@@ -27,109 +27,122 @@ FocusScope {
         }
     }
 
-    WebEngineView {
-        id: view
+    WebEngineProfilePrototype {
+        id: store
+        storageName: "docview"
+        httpCacheType: WebEngineProfile.NoCache
+        persistentCookiesPolicy: WebEngineProfile.NoPersistentCookies
+        persistentPermissionsPolicy: WebEngineProfile.AskEveryTime
+    }
+    // The profile exists only once this component is complete; a view without one crashes.
+    Component.onCompleted: holder.active = true
+    readonly property Item view: holder.item
+    Loader {
+        id: holder
+        active: false
         anchors.fill: parent
         focus: true
-        backgroundColor: "white"
+        sourceComponent: page
+    }
+    Component {
+        id: page
+        WebEngineView {
+            id: view
+            focus: true
+            backgroundColor: "white"
 
-        profile: WebEngineProfile {
-            storageName: "docview"
-            offTheRecord: false
-            httpCacheType: WebEngineProfile.NoCache
-            persistentCookiesPolicy: WebEngineProfile.NoPersistentCookies
-            spellCheckEnabled: false
-            isPushServiceEnabled: false
-        }
-        settings {
-            scrollAnimatorEnabled: true
-            forceDarkMode: ui.night
-            localContentCanAccessRemoteUrls: false
-            localContentCanAccessFileUrls: false
-            javascriptCanOpenWindows: false
-            javascriptCanAccessClipboard: false
-            javascriptCanPaste: false
-            allowWindowActivationFromJavaScript: false
-            webGLEnabled: false
-            pluginsEnabled: false
-            screenCaptureEnabled: false
-            webRTCPublicInterfacesOnly: true
-            dnsPrefetchEnabled: false
-            hyperlinkAuditingEnabled: false
-            allowGeolocationOnInsecureOrigins: false
-            navigateOnDropEnabled: false
-            touchIconsEnabled: false
-            autoLoadIconsForPage: false
-            errorPageEnabled: false
-            fullScreenSupportEnabled: false
-        }
-
-        // Runs apart from the page's own scripts.
-        function js(code, then) { runJavaScript(code, WebEngineScript.ApplicationWorld, then ?? (() => {})); }
-        function headings() {
-            js(`(() => { window.__h = [...document.querySelectorAll("h1,h2,h3")].filter(e => e.getClientRects().length && e.innerText.trim()).slice(0, 2000);
-                const top = Math.min(...__h.map(e => +e.tagName[1]));
-                return __h.map(e => ({ t: e.innerText.trim().replace(/\\s+/g, " ").slice(0, 200), d: e.tagName[1] - top })) })()`,
-                r => { web.report("headings", r ?? []); web.track(); });
-        }
-        function state() {
-            web.report("state", { title: title, url: url.toString(), loading: loading, back: canGoBack, forward: canGoForward });
-        }
-
-        onTitleChanged: state()
-        onUrlChanged: state()
-        onCanGoBackChanged: state()
-        onCanGoForwardChanged: state()
-        onLoadingChanged: info => {
-            state();
-            if (info.status !== WebEngineView.LoadSucceededStatus)
-                return;
-            if (ui.webImport && userScripts.collection.length) {
-                userScripts.collection = [];
-                web.report("imported", null);
+            // Kept on disk: pages remember things between visits (quiz progress, their theme).
+            profile: store.instance()
+            settings {
+                scrollAnimatorEnabled: true
+                forceDarkMode: ui.night
+                localContentCanAccessRemoteUrls: false
+                localContentCanAccessFileUrls: false
+                javascriptCanOpenWindows: false
+                javascriptCanAccessClipboard: false
+                javascriptCanPaste: false
+                allowWindowActivationFromJavaScript: false
+                webGLEnabled: false
+                pluginsEnabled: false
+                screenCaptureEnabled: false
+                webRTCPublicInterfacesOnly: true
+                dnsPrefetchEnabled: false
+                hyperlinkAuditingEnabled: false
+                allowGeolocationOnInsecureOrigins: false
+                navigateOnDropEnabled: false
+                touchIconsEnabled: false
+                autoLoadIconsForPage: false
+                errorPageEnabled: false
+                fullScreenSupportEnabled: false
             }
-            if (web.y0 > 0 && !url.toString().includes("#"))
-                js(`scrollTo({ top: ${web.y0}, behavior: "instant" })`);
-            web.y0 = 0;
-            if (ui.side)
-                headings();
-            web.track();
-        }
-        onScrollPositionChanged: web.track()
 
-        onNavigationRequested: r => app.allow(r.url, r.isMainFrame) ? r.accept() : r.reject()
-        onNewWindowRequested: r => { if (r.userInitiated && app.allow(r.requestedUrl, true)) url = r.requestedUrl; }
-        onPermissionRequested: p => p.deny()
-        onFileDialogRequested: r => { r.accepted = true; r.dialogReject(); app.run("say", "docview does not give files to web pages"); }
-        onColorDialogRequested: r => { r.accepted = true; r.dialogReject(); }
-        onAuthenticationDialogRequested: r => { r.accepted = true; r.dialogReject(); }
-        onContextMenuRequested: r => { r.accepted = true; menu.open(r); }
-        onTooltipRequested: r => {
-            r.accepted = true;
-            spot.x = r.x;
-            spot.y = r.y + 14;
-            r.text ? Window.window.showTip(spot, r.text, "") : Window.window.hideTip();
-        }
-        onJavaScriptDialogRequested: r => {
-            if (r.type === JavaScriptDialogRequest.DialogTypeBeforeUnload)
-                return r.dialogAccept();
-            r.accepted = true;
-            dialog.sourceComponent = null;
-            dialog.request = r;
-            dialog.sourceComponent = box;
-        }
-        onLinkHovered: to => web.hover = to.toString().startsWith("file:") ? decodeURIComponent(to.toString().replace(/^file:\/\/.*\//, "")) : to.toString()
-        onFindTextFinished: r => web.report("find", { n: r.numberOfMatches, i: r.activeMatch })
-        onPdfPrintingFinished: (path, ok) => ok ? web.report("printed", { path: path }) : app.run("say", "Could not prepare the page for printing")
-        onRenderProcessTerminated: status => { if (status !== WebEngineView.NormalTerminationStatus) app.run("say", "The page crashed. Reload it with Ctrl+R."); }
+            // Runs apart from the page's own scripts.
+            function js(code, then) { runJavaScript(code, WebEngineScript.ApplicationWorld, then ?? (() => {})); }
+            function headings() {
+                js(`(() => { window.__h = [...document.querySelectorAll("h1,h2,h3")].filter(e => e.getClientRects().length && e.innerText.trim()).slice(0, 2000);
+                    const top = Math.min(...__h.map(e => +e.tagName[1]));
+                    return __h.map(e => ({ t: e.innerText.trim().replace(/\\s+/g, " ").slice(0, 200), d: e.tagName[1] - top })) })()`,
+                    r => { web.report("headings", r ?? []); web.track(); });
+            }
+            function state() {
+                web.report("state", { title: title, url: url.toString(), loading: loading, back: canGoBack, forward: canGoForward });
+            }
 
-        Component.onCompleted: {
-            const scripts = [{
-                // A slim scroll bar, unless the page styles its own.
-                name: "bars", worldId: WebEngineScript.ApplicationWorld, injectionPoint: WebEngineScript.DocumentReady, runsOnSubFrames: true,
-                sourceCode: "(() => { const s = document.createElement('style'); s.textContent = ':where(html){scrollbar-width:thin;scrollbar-color:#8888 transparent}'; document.head && document.head.prepend(s) })()"
-            }];
-            userScripts.collection = ui.webImport ? scripts.concat([{ name: "import", worldId: WebEngineScript.MainWorld, injectionPoint: WebEngineScript.DocumentCreation, sourceCode: ui.webImport }]) : scripts;
+            onTitleChanged: state()
+            onUrlChanged: state()
+            onCanGoBackChanged: state()
+            onCanGoForwardChanged: state()
+            onLoadingChanged: info => {
+                state();
+                if (info.status !== WebEngineView.LoadSucceededStatus)
+                    return;
+                if (ui.webImport && userScripts.collection.length) {
+                    userScripts.collection = [];
+                    web.report("imported", null);
+                }
+                if (web.y0 > 0 && !url.toString().includes("#"))
+                    js(`scrollTo({ top: ${web.y0}, behavior: "instant" })`);
+                web.y0 = 0;
+                if (ui.side)
+                    headings();
+                web.track();
+            }
+            onScrollPositionChanged: web.track()
+
+            onNavigationRequested: r => app.allow(r.url, r.isMainFrame) ? r.accept() : r.reject()
+            onNewWindowRequested: r => { if (r.userInitiated && app.allow(r.requestedUrl, true)) url = r.requestedUrl; }
+            onPermissionRequested: p => p.deny()
+            onFileDialogRequested: r => { r.accepted = true; r.dialogReject(); app.run("say", "docview does not give files to web pages"); }
+            onColorDialogRequested: r => { r.accepted = true; r.dialogReject(); }
+            onAuthenticationDialogRequested: r => { r.accepted = true; r.dialogReject(); }
+            onContextMenuRequested: r => { r.accepted = true; menu.open(r); }
+            onTooltipRequested: r => {
+                r.accepted = true;
+                spot.x = r.x;
+                spot.y = r.y + 14;
+                r.text ? Window.window.showTip(spot, r.text, "") : Window.window.hideTip();
+            }
+            onJavaScriptDialogRequested: r => {
+                if (r.type === JavaScriptDialogRequest.DialogTypeBeforeUnload)
+                    return r.dialogAccept();
+                r.accepted = true;
+                dialog.sourceComponent = null;
+                dialog.request = r;
+                dialog.sourceComponent = box;
+            }
+            onLinkHovered: to => web.hover = to.toString().startsWith("file:") ? decodeURIComponent(to.toString().replace(/^file:\/\/.*\//, "")) : to.toString()
+            onFindTextFinished: r => web.report("find", { n: r.numberOfMatches, i: r.activeMatch })
+            onPdfPrintingFinished: (path, ok) => ok ? web.report("printed", { path: path }) : app.run("say", "Could not prepare the page for printing")
+            onRenderProcessTerminated: status => { if (status !== WebEngineView.NormalTerminationStatus) app.run("say", "The page crashed. Reload it with Ctrl+R."); }
+
+            Component.onCompleted: {
+                const scripts = [{
+                    // A slim scroll bar, unless the page styles its own.
+                    name: "bars", worldId: WebEngineScript.ApplicationWorld, injectionPoint: WebEngineScript.DocumentReady, runsOnSubFrames: true,
+                    sourceCode: "(() => { const s = document.createElement('style'); s.textContent = '::-webkit-scrollbar{width:12px;height:12px;background:transparent}::-webkit-scrollbar-thumb{background:#8887;border-radius:6px;border:3px solid transparent;background-clip:padding-box}::-webkit-scrollbar-thumb:hover{background-color:#888c}::-webkit-scrollbar-corner{background:transparent}'; document.head && document.head.prepend(s) })()"
+                }];
+                userScripts.collection = ui.webImport ? scripts.concat([{ name: "import", worldId: WebEngineScript.MainWorld, injectionPoint: WebEngineScript.DocumentCreation, sourceCode: ui.webImport }]) : scripts;
+            }
         }
     }
 

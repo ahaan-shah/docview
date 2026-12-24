@@ -12,7 +12,9 @@ pub const FLAGS: &str = concat!(
     "--host-resolver-rules=\"MAP * ~NOTFOUND\" ",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp ",
     "--disable-background-networking --disable-component-update --no-pings ",
-    "--js-flags=--max-semi-space-size=1,--optimize-for-size --num-raster-threads=2 --enable-low-end-device-mode"
+    "--js-flags=--max-semi-space-size=1,--optimize-for-size --num-raster-threads=2 ",
+    // The low-end mode would also paint in 16-bit color.
+    "--enable-low-end-device-mode --disable-rgba-4444-textures"
 );
 
 /// Files shown as web pages: by extension, or by content for files without one.
@@ -91,7 +93,7 @@ fn read_store(db: &Path) -> Option<Vec<(String, String)>> {
             let p = if h.is_null() { std::ptr::null_mut() } else { libc::dlsym(h, n.as_ptr()) };
             (!p.is_null()).then_some(p)
         };
-        let run = || -> Option<()> {
+        let mut run = || -> Option<()> {
             let open: Open = std::mem::transmute(sym(c"sqlite3_open_v2")?);
             let prepare: Prepare = std::mem::transmute(sym(c"sqlite3_prepare_v2")?);
             let step: Call = std::mem::transmute(sym(c"sqlite3_step")?);

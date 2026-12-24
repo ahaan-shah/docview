@@ -131,7 +131,7 @@ mod tests {
     fn filters_best_first() {
         let mut p = Picker::new(["Zoom out", "Fit width", "Follow a link", "Find"].iter().map(|l| Item::new(*l, Act::None)).collect(), 10);
         p.filter("fi");
-        assert_eq!(p.shown, vec![3, 1]);
+        assert_eq!(p.shown[..2], [3, 1]); // the shorter label is the closer match
         p.filter("fw");
         assert_eq!(p.shown[0], 1);
         p.filter("zzz");

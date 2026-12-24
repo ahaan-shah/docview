@@ -5,7 +5,11 @@ Panel {
     width: Math.min(580, maxWidth)
     height: 54 + (list.count ? Math.min(list.contentHeight, maxHeight * 0.72 - 60) + 8 : 40)
 
+    // Labels line up, whether or not their row has an icon.
+    property bool iconed: false
+
     function fill(d, w, h) {
+        iconed = d.items.some(i => i.icon || i.dot);
         maxWidth = w;
         maxHeight = h;
         input.hint = d.hint;
@@ -63,7 +67,7 @@ Panel {
             }
             Rectangle { x: 13; anchors.verticalCenter: parent.verticalCenter; visible: row.modelData.dot !== ""; width: 14; height: 14; radius: 7; color: row.modelData.dot || "transparent" }
             Label {
-                anchors { left: parent.left; leftMargin: row.modelData.icon || row.modelData.dot ? 40 : row.inset; right: hint.left; rightMargin: 14; verticalCenter: parent.verticalCenter }
+                anchors { left: parent.left; leftMargin: picker.iconed ? 40 : row.inset; right: hint.left; rightMargin: 14; verticalCenter: parent.verticalCenter }
                 text: row.modelData.label
                 elide: Text.ElideMiddle
                 color: row.ListView.isCurrentItem ? pal.bright : pal.fg

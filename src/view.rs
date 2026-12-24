@@ -101,7 +101,6 @@ pub mod cursor {
     pub const ARROW: i32 = 0;
     pub const TEXT: i32 = 1;
     pub const HAND: i32 = 2;
-    pub const GRAB: i32 = 3;
 }
 
 type PageMarks = Rc<Vec<(Rect, Vec<Rect>, Color)>>;
@@ -804,7 +803,10 @@ impl View {
         let tile = TILE as f64;
         let page_bg = argb(255, self.night.map(|n| n.bg).unwrap_or([255; 3]));
         let snap = |v: f64| (v * s).round() / s;
-        let margin = vh * 0.75;
+        // Draw ahead by up to 3/4 of a screen, but only what fits the cache next to the screen:
+        // tiles that are wanted are never dropped, so asking for too many would never settle.
+        let screen = (vw * s * vh * s * 4.0).max(1.0);
+        let margin = vh * ((self.cache_limit as f64 * 0.7 / screen - 1.0) / 2.0).clamp(0.0, 0.75);
         let fill = |x: f64, y: f64, w: f64, h: f64, color: u32| Fill { x: x as f32, y: y as f32, w: w as f32, h: h as f32, color };
         let (mut jobs, mut prefetch, mut previews) = (Vec::new(), Vec::new(), Vec::new());
         for i in self.pages_between(sy - margin, sy + vh + margin) {
@@ -815,9 +817,16 @@ impl View {
             let visible = b.y + b.h >= sy && b.y <= sy + vh;
             let page = i as u32;
             let min_gen = self.page_gen.get(&page).copied().unwrap_or(0);
-            let fresh = |t: &Tile| t.generation >= min_gen;
+            // Is this tile there (and wanted: that keeps it in the cache)?
+            let mut have = |k: TileKey| match self.tiles.get_mut(&k) {
+                Some(t) => {
+                    t.used = frame;
+                    t.generation >= min_gen
+                }
+                None => false,
+            };
             let pkey = TileKey { page, scale: 0, tx: 0, ty: 0 };
-            if !self.tiles.get(&pkey).is_some_and(fresh) {
+            if !have(pkey) {
                 previews.push(Job { page, scale: 0, tiles: vec![(0, 0)] });
             }
             // Visible part of the page, in page device pixels.
@@ -835,7 +844,7 @@ impl View {
             let mut have_all = true;
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
-                    if !self.tiles.get(&TileKey { page, scale: rq, tx, ty }).is_some_and(fresh) {
+                    if !have(TileKey { page, scale: rq, tx, ty }) {
                         want.push((tx, ty));
                         have_all = false;
                     }
@@ -852,7 +861,7 @@ impl View {
                 let mut later = Vec::new();
                 for ty in (y0..ty0).chain(ty1 + 1..=y1) {
                     for tx in tx0..=tx1 {
-                        if !self.tiles.get(&TileKey { page, scale: rq, tx, ty }).is_some_and(fresh) {
+                        if !have(TileKey { page, scale: rq, tx, ty }) {
                             later.push((tx, ty));
                         }
                     }
@@ -1164,11 +1173,6 @@ impl View {
 
     pub fn has_selection(&self) -> bool {
         !self.sel_rects.is_empty()
-    }
-
-    /// Whether the selection is finished (no button held).
-    pub fn selecting(&self) -> bool {
-        self.drag.active
     }
 
     /// Bounding box in view coordinates of the selection's visible part, or of the clicked
@@ -1546,7 +1550,10 @@ mod tests {
     /// Draw, wait for the render thread, and draw again until nothing is missing.
     fn settle(v: &mut View, rx: &std::sync::mpsc::Receiver<Msg>) -> Frame {
         v.frame();
-        while let Ok(m) = rx.recv_timeout(Duration::from_millis(600)) {
+        let mut n = 0;
+        while let Ok(m) = rx.recv_timeout(Duration::from_millis(300)) {
+            n += 1;
+            assert!(n < 300, "tiles are requested over and over");
             if let Msg::Tile(t) = m {
                 v.on_rendered(t);
             }
@@ -1609,7 +1616,7 @@ mod tests {
             settle(&mut v, &rx);
         }
         // The current screen and its surroundings are never evicted, so allow them on top.
-        assert!(v.tile_bytes < 60 << 20, "{}", v.tile_bytes);
+        assert!(v.tile_bytes < 40 << 20, "{}", v.tile_bytes);
         assert!(v.tiles.len() < 80);
     }
 }

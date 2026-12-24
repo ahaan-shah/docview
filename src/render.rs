@@ -47,12 +47,6 @@ pub struct TileKey {
     pub ty: u32,
 }
 
-impl TileKey {
-    pub fn scale_f(&self) -> f64 {
-        self.scale as f64 / 1000.0
-    }
-}
-
 pub fn quantize(scale: f64) -> u32 {
     (scale * 1000.0).round().max(1.0) as u32
 }

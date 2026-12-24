@@ -5,6 +5,8 @@
 use crate::app::App;
 use crate::icons;
 
+// Tests never start Qt, so they call neither `run_shell` nor `wake`.
+#[cfg_attr(test, allow(dead_code))]
 #[cxx::bridge]
 pub mod ffi {
     /// A filled rectangle in view coordinates, color 0xAARRGGBB (not premultiplied).

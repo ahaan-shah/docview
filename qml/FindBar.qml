@@ -3,7 +3,7 @@ import QtQuick
 // A pill that floats over the document's corner.
 Rectangle {
     id: bar
-    width: Math.min(380, parent.width - 24)
+    width: parent ? parent.width : 0
     height: 40
     radius: 20
     color: pal.pop

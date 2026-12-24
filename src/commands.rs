@@ -80,7 +80,7 @@ pub const COMMANDS: &[Command] = &[
     c("select-all", "Select all text on the page", &["Ctrl+A"], None, "Text"),
     c("highlight", "Highlight selection or match", &["Ctrl+H", "Shift+H"], Some("highlight"), "Text"),
     c("unhighlight", "Remove highlight", &["Delete", "Shift+Delete"], Some("trash"), "Text"),
-    c("highlight-color", "Highlight color…", &[], None, "Text"),
+    c("highlight-color", "Highlight color…", &[], Some("highlight"), "Text"),
     c("undo", "Undo highlight change", &["Ctrl+Z"], None, "Text"),
     c("redo", "Redo highlight change", &["Ctrl+Shift+Z", "Ctrl+Y"], None, "Text"),
     c("highlights", "Go to highlight…", &["Ctrl+Shift+H"], None, "Text"),

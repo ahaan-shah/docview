@@ -40,12 +40,13 @@ Item {
             hoverEnabled: true
             onClicked: app.run(bar.open ? "open-recent" : "open")
         }
+        TextMetrics { id: dirSize; font: dir.font; text: ui.dir + "  /  " }
         Label {
             id: dir
-            visible: text && bar.width > 860
+            visible: ui.dir !== "" && bar.width > 860
             anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
-            width: visible ? Math.min(implicitWidth, (spot.x - 40) * 0.45) : 0
-            text: ui.dir ? ui.dir + "  /  " : ""
+            width: visible ? Math.min(Math.ceil(dirSize.advanceWidth) + 1, (spot.x - 40) * 0.45) : 0
+            text: dirSize.text
             elide: Text.ElideMiddle
             color: pal.muted
         }

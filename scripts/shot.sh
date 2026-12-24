@@ -6,6 +6,7 @@
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=$(realpath -m "$1"); file=${2:+$(realpath "$2")}; cmds=$3; size=${4:-1100x740}; wait=${5:-3}
 home=${DOCVIEW_TEST_HOME:-$(mktemp -d)}
+[ -n "$DOCVIEW_TEST_HOME" ] || trap 'rm -rf "$home"' EXIT
 run=$(mktemp)
 cat > "$run" <<EOF
 #!/bin/bash

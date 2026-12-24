@@ -55,6 +55,10 @@ fn lean_env(gpu: bool) {
     }
     // Flat 2D pages need no depth buffer: a full-window surface less in graphics memory.
     def("QSG_NO_DEPTH_BUFFER", "1");
+    // Qt sizes its icon atlas after the window: 32 MB of graphics memory at 2880 px, times the
+    // allocator's rounding. Our icons fit in far less.
+    def("QSG_ATLAS_WIDTH", "1024");
+    def("QSG_ATLAS_HEIGHT", "1024");
     // A platform theme plugin (qt6ct, KDE) would only load widget styling docview never shows.
     if let Some(t) = std::env::var_os("QT_QPA_PLATFORMTHEME") {
         let _ = QT_THEME.set(t);
@@ -66,6 +70,8 @@ fn lean_env(gpu: bool) {
     #[cfg(target_env = "gnu")]
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
+        // Tile buffers get their own mappings, so they leave no holes in the heap.
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
     }
 }
 

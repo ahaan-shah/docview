@@ -187,6 +187,11 @@ impl Drop for Renderer {
     }
 }
 
+/// Poppler keeps every font and object it has read for as long as the document is open: tens of
+/// MB after a long scroll. Once the view has rested this long, the worker closes its copy.
+/// Opening it again takes a few milliseconds.
+const REST: std::time::Duration = std::time::Duration::from_millis(800);
+
 fn worker(shared: Arc<(Mutex<Queue>, Condvar)>, tx: Sender<Msg>) {
     enum Work {
         Tiles(Job),
@@ -195,12 +200,26 @@ fn worker(shared: Arc<(Mutex<Queue>, Condvar)>, tx: Sender<Msg>) {
     let (lock, cv) = &*shared;
     let mut doc: Option<poppler::Document> = None;
     let mut loaded_gen = 0u64;
+    let mut drawn = 0;
+    let mut scratch = Vec::new();
     loop {
         let (work, generation, recolor, rotation, reload) = {
             let mut q = lock.lock().unwrap();
             q.in_flight = None;
             while !q.quit && q.jobs.is_empty() && q.thumbs.is_empty() {
-                q = cv.wait(q).unwrap();
+                if drawn == 0 {
+                    q = cv.wait(q).unwrap();
+                    continue;
+                }
+                let (guard, wait) = cv.wait_timeout(q, REST).unwrap();
+                q = guard;
+                if wait.timed_out() && q.jobs.is_empty() && q.thumbs.is_empty() {
+                    // Back to a fresh document at the next request.
+                    (doc, drawn, loaded_gen, scratch) = (None, 0, 0, Vec::new());
+                    drop(q);
+                    crate::trim_heap();
+                    q = lock.lock().unwrap();
+                }
             }
             if q.quit {
                 return;
@@ -223,10 +242,11 @@ fn worker(shared: Arc<(Mutex<Queue>, Condvar)>, tx: Sender<Msg>) {
             doc = path.and_then(|p| pdf::open_raw(&p, password.as_deref()).ok());
             loaded_gen = g;
         }
+        drawn += 1;
         match work {
             Work::Tiles(job) => {
                 let Some(d) = &doc else { continue };
-                for out in render_job(d, &job, recolor, rotation) {
+                for out in render_job(d, &job, recolor, rotation, &mut scratch) {
                     if !send(&tx, Msg::Tile(Rendered { generation, ..out })) {
                         return;
                     }
@@ -250,12 +270,14 @@ pub fn page_image(doc: &poppler::Document, page: u32, width: i32, recolor: Optio
     let (pw, ph) = crate::layout::rot_size(rot, uw, uh);
     let s = width.clamp(16, 1024) as f64 / pw.max(1.0);
     let (w, h) = (width, ((ph * s).round() as i32).clamp(1, width * 6));
-    Some((w, h, draw(&page, s, 0, 0, w, h, recolor, rot)?))
+    let mut px = Vec::new();
+    draw(&page, s, 0, 0, w, h, recolor, rot, &mut px)?;
+    Some((w, h, px))
 }
 
 /// Render the requested tiles of one page. Neighbouring tiles are drawn in one pass (poppler
 /// walks the whole page content stream per call), capped so the scratch surface stays small.
-fn render_job(doc: &poppler::Document, job: &Job, recolor: Option<Recolor>, rot: u32) -> Vec<Rendered> {
+fn render_job(doc: &poppler::Document, job: &Job, recolor: Option<Recolor>, rot: u32, data: &mut Vec<u8>) -> Vec<Rendered> {
     let Some(page) = doc.page(job.page as i32) else { return Vec::new() };
     let (uw, uh) = page.size();
     let (pw, ph) = crate::layout::rot_size(rot, uw, uh);
@@ -263,7 +285,8 @@ fn render_job(doc: &poppler::Document, job: &Job, recolor: Option<Recolor>, rot:
     if job.scale == 0 {
         let s = PREVIEW_W / pw.max(1.0);
         let (w, h) = ((pw * s).ceil() as i32, (ph * s).ceil() as i32);
-        if let Some(data) = draw(&page, s, 0, 0, w, h, recolor, rot) {
+        let mut data = Vec::new();
+        if draw(&page, s, 0, 0, w, h, recolor, rot, &mut data).is_some() {
             out.push(Rendered { key: TileKey { page: job.page, scale: 0, tx: 0, ty: 0 }, generation: 0, w, h, data });
         }
         return out;
@@ -297,7 +320,9 @@ fn render_job(doc: &poppler::Document, job: &Job, recolor: Option<Recolor>, rot:
         if uw <= 0 || uh <= 0 {
             continue;
         }
-        let Some(data) = draw(&page, s, ux as i32, uy as i32, uw, uh, recolor, rot) else { continue };
+        if draw(&page, s, ux as i32, uy as i32, uw, uh, recolor, rot, data).is_none() {
+            continue;
+        }
         let stride = uw as usize * 4;
         for (tx, ty) in batch {
             let x = (tx * TILE - ux) as usize;
@@ -334,10 +359,13 @@ fn bounds(batch: &[(u32, u32)], extra: (u32, u32)) -> (u32, u32, u32, u32) {
 
 /// Render the device-pixel rectangle (x, y, w, h) of a page at `scale` into packed BGRA rows.
 #[allow(clippy::too_many_arguments)]
-fn draw(page: &poppler::Page, scale: f64, x: i32, y: i32, w: i32, h: i32, recolor: Option<Recolor>, rot: u32) -> Option<Vec<u8>> {
+#[allow(clippy::too_many_arguments)]
+fn draw(page: &poppler::Page, scale: f64, x: i32, y: i32, w: i32, h: i32, recolor: Option<Recolor>, rot: u32, px: &mut Vec<u8>) -> Option<()> {
     // ARGB32 painted opaque white: Qt uploads the bytes to a texture without
-    // converting them.
-    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
+    // converting them. `px` is reused from page to page.
+    px.resize(w as usize * h as usize * 4, 0);
+    // The surface is gone before `px` is touched again.
+    let surface = unsafe { cairo::ImageSurface::create_for_data_unsafe(px.as_mut_ptr(), cairo::Format::ARgb32, w, h, w * 4) }.ok()?;
     {
         let cr = cairo::Context::new(&surface).ok()?;
         cr.set_source_rgb(1.0, 1.0, 1.0);
@@ -376,18 +404,12 @@ fn draw(page: &poppler::Page, scale: f64, x: i32, y: i32, w: i32, h: i32, recolo
             page.render(&cr);
         }
     }
-    surface.flush();
-    let stride = surface.stride() as usize;
-    let data = surface.data().ok()?;
-    let row = w as usize * 4;
-    let mut out = Vec::with_capacity(row * h as usize);
-    for r in 0..h as usize {
-        out.extend_from_slice(&data[r * stride..r * stride + row]);
-    }
+    surface.finish();
+    drop(surface);
     if let Some(rc) = recolor {
-        apply_recolor(&mut out, rc);
+        apply_recolor(px, rc);
     }
-    Some(out)
+    Some(())
 }
 
 /// Lightness inversion between the theme's background and foreground. Hue offsets from gray
@@ -421,7 +443,8 @@ mod tests {
             let Some((_, quads, _)) = pdf::page_highlights(&page).into_iter().find(|h| !h.1.is_empty()) else { continue };
             let q = quads[0];
             let (w, h) = page.size();
-            let px = draw(&page, 1.0, 0, 0, w.ceil() as i32, h.ceil() as i32, None, 0).unwrap();
+            let mut px = Vec::new();
+            draw(&page, 1.0, 0, 0, w.ceil() as i32, h.ceil() as i32, None, 0, &mut px).unwrap();
             // Average over the quad: colored, not white paper.
             let (mut sum, mut n) = ([0u64; 3], 0u64);
             for y in q.y0.ceil() as usize..q.y1.floor() as usize {

@@ -23,7 +23,7 @@ FocusScope {
         case "find": view.findText(d.text, (d.case ? WebEngineView.FindCaseSensitively : 0) | (d.back ? WebEngineView.FindBackward : 0)); break;
         case "print": view.printToPdf(d.path); break;
         case "headings": view.headings(); break;
-        case "go": view.js(`window.__h && __h[${d.i}] && __h[${d.i}].scrollIntoView({block: "start"})`); break;
+        case "go": view.goTo(d.i); break;
         }
     }
 
@@ -83,6 +83,17 @@ FocusScope {
                     const top = Math.min(...__h.map(e => +e.tagName[1]));
                     return __h.map(e => ({ t: e.innerText.trim().replace(/\\s+/g, " ").slice(0, 200), d: e.tagName[1] - top })) })()`,
                     r => { web.report("headings", r ?? []); web.track(); });
+            }
+            // Bring a heading to the top, or just under a bar the page keeps there.
+            function goTo(i) {
+                js(`(() => { const h = window.__h && __h[${i}]; if (!h) return;
+                    h.scrollIntoView({ block: "start", behavior: "instant" });
+                    let bar = 0;
+                    for (const e of document.elementsFromPoint(innerWidth / 2, 2)) {
+                        if (["fixed", "sticky"].includes(getComputedStyle(e).position) && !e.contains(h)) bar = Math.max(bar, e.getBoundingClientRect().bottom);
+                    }
+                    const gap = h.getBoundingClientRect().top - (bar < innerHeight / 3 ? bar : 0) - 10;
+                    if (gap < 0) scrollBy({ top: gap, behavior: "instant" }) })()`);
             }
             function state() {
                 web.report("state", { title: title, url: url.toString(), loading: loading, back: canGoBack, forward: canGoForward });

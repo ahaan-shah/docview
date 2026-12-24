@@ -11,7 +11,7 @@ in the background, keeps a small, capped cache, and uses no CPU while you read.
 
 [Install](#install) · [Features](#features) · [Keyboard](#keyboard) · [Settings](#settings) · [Your data](#your-data) · [Building](#building-from-source)
 
-<img src="docs/screenshots/viewer.png" alt="A PDF open in docview, fitted to the window width, with a word selected" width="900">
+<img src="docs/screenshots/viewer.png" alt="A PDF open in docview, with the sidebar, a highlight and selected text" width="900">
 
 </div>
 
@@ -55,6 +55,8 @@ engine (Qt WebEngine), scrolled on the GPU. It has the same bar, sidebar and sho
 - Reload (`Ctrl R`), and open in your browser (`Ctrl Shift B`).
 - docview remembers your place in every page, and what the page itself saved (quiz progress, a theme choice).
 
+<img src="docs/screenshots/web.png" alt="A web page in docview with its headings in the sidebar" width="900">
+
 The page gets plain keys, so scrolling and typing into forms work as in a
 browser. Edit the file and the page reloads.
 
@@ -74,7 +76,7 @@ registry, so the top bar buttons, keyboard shortcuts and the command palette
 <table>
 <tr>
 <td><img src="docs/screenshots/palette.png" alt="The command palette, filtered to fit commands"></td>
-<td><img src="docs/screenshots/shortcuts.png" alt="The keyboard shortcut sheet"></td>
+<td><img src="docs/screenshots/home.png" alt="The start screen with recent documents and their covers"></td>
 </tr>
 </table>
 
@@ -85,10 +87,19 @@ it follows your desktop's light or dark preference and accent colour through
 the XDG portal.
 
 **Light on your computer.**
-- With a 1,300-page book open it uses about **60 MB** of memory, and stays around 100–120 MB while you scroll, zoom and search through it. Rendered tiles live in a cache capped at 48 MB (`cache_mb`).
-- First page on screen in about 0.2 seconds, even for large books.
+- About **75 MB** of memory with a 116-page book open, and about 100 MB after scrolling through it. Rendered pages live in a cache capped at 48 MB (`cache_mb`).
+- The window is up in about a quarter of a second.
 - No CPU while idle: there are no timers or polling. The file and your palette are watched with inotify.
-- Smooth scrolling on HiDPI and high-refresh screens: pages are composited on the integrated GPU with Vulkan, never the NVIDIA GPU, so a sleeping discrete GPU on a hybrid laptop stays asleep. That takes some graphics memory (~60–80 MB); `gpu = false` switches to software rendering. Without a Vulkan driver docview falls back to software by itself.
+- Smooth scrolling on HiDPI and high-refresh screens: pages are composited on the integrated GPU with Vulkan, never the NVIDIA GPU, so a sleeping discrete GPU on a hybrid laptop stays asleep. `gpu = false` switches to software rendering. Without a Vulkan driver docview falls back to software by itself.
+- A web page takes about 340 MB, all of Chromium's processes counted.
+
+Measured on one laptop (Iris Xe, 2880×1620 window), against Chromium with an empty profile:
+
+| | docview, PDF | Chromium, PDF | docview, web page | Chromium, web page |
+|---|---|---|---|---|
+| Window on screen | 0.23 s | 2.8 s | 0.47 s | 2.7 s |
+| Memory, just opened | 75 MB | 482 MB | 336 MB | 465 MB |
+| Memory, after 60 × `PgDn` | 99 MB | 540 MB | 354 MB | 487 MB |
 
 **Live reload.** When the PDF changes on disk (say, LaTeX rebuilt it),
 docview reloads it and keeps your place.
@@ -222,7 +233,7 @@ font = "Inter"           # UI font
 cache_mb = 48            # memory for rendered pages
 mode = "system"          # "system" (pywal, else desktop light/dark), "light" or "dark"
 topbar = true
-gpu = true               # Vulkan; false = software rendering (less memory, choppier)
+gpu = true               # Vulkan; false = software rendering (choppier)
 
 [keys]                   # command id = key combo; several: "H, Ctrl+H"
 highlight = "Ctrl+H"

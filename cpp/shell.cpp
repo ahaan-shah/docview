@@ -341,7 +341,10 @@ public:
         clock.start();
         shell->view = this;
     }
-    ~PageView() override { shell->view = nullptr; }
+    ~PageView() override {
+        if (shell)
+            shell->view = nullptr;
+    }
 
     qreal position() const { return info.max_y > 0 ? info.y / info.max_y : 0; }
     qreal share() const { return info.max_y > 0 ? info.view_h / (info.view_h + info.max_y) : 1; }
@@ -1063,8 +1066,9 @@ std::int32_t run_shell(rust::Box<App> app) {
         if (const QString steps = qEnvironmentVariable("DOCVIEW_RUN"); !steps.isEmpty())
             QTimer::singleShot(700, win, [win, steps] { script(win, steps.split(QLatin1Char(';'), Qt::SkipEmptyParts)); });
         code = QGuiApplication::exec();
-        shell = nullptr;
+        // The interface goes first and still talks to the shell, which goes last.
     }
+    shell = nullptr;
     return code;
 }
 

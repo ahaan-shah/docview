@@ -22,6 +22,7 @@ cargo test --release
 cargo run --release --example make_sample -- tests/fixtures/sample.pdf 12
 scripts/shot.sh out.png [file] ['cmd;cmd'] [WxH] [seconds]   # screenshot on hidden workspace 9
 scripts/measure.sh [pid]                    # PSS / RSS / GPU memory / CPU of the whole process tree
+scripts/smoke.sh file...                    # off-screen run through the interface, fails on QML errors (CI)
 scripts/install.sh [--default]              # per-user install into ~/.local
 ```
 
@@ -109,12 +110,24 @@ changed keys into the QML map `ui`, `theme` into `pal`, `tips` into `tips`; othe
   comparing (mtime, len) with `own_save`.
 - Render results carry a generation; older ones are dropped. Pages touched by an annotation edit
   keep their old tiles on screen until fresh ones arrive.
+- Going fullscreen from workspace 9 moves the window to the active workspace: do not test it there.
+- In QML an `id` hides a property of the same name (`text` in a Prompt was the label).
+- The software renderer (`gpu = false`) draws only ready-made nodes under transform nodes; see PageNode.
 - The window must work at any size: Hyprland tiles windows.
 - `MALLOC_ARENA_MAX` in the env is read before `main`; use `mallopt` (done in `lean_env`).
 - Edition 2024: `gen` is a reserved keyword. cxx does not accept `cfg_attr` inside the bridge.
 - Unit tests must not touch Qt symbols (`cfg(test)` stubs in main.rs).
 
-@@MEASURED@@
+## Measured (2026-12-25, 1440x810 window at scale 2, 116-page PDF / large HTML notes, medians of 3)
+
+| | docview 0.2 | 0.1.4 (GTK) | Chromium |
+|---|---|---|---|
+| PDF: window / PSS open / after 60 PgDn | 230 ms / 75 / 99 MB | 889 ms / 94 / 137 MB | 2.8 s / 482 / 540 MB |
+| PDF: graphics memory | 214 MB | 170 MB | 257 MB |
+| HTML: window / PSS open / after 60 PgDn | 468 ms / 336 / 354 MB | 3.2 s / 315 / 352 MB | 2.7 s / 465 / 487 MB |
+| Idle CPU over 10 s (PDF / HTML) | 0 / 0 s | 0 / 0.14 s | 0.12 / 0.27 s |
+
+After a web page, a PDF in the same window keeps ~245 MB: Chromium cannot be unloaded.
 
 ## Git and releases
 

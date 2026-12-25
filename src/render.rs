@@ -359,7 +359,6 @@ fn bounds(batch: &[(u32, u32)], extra: (u32, u32)) -> (u32, u32, u32, u32) {
 
 /// Render the device-pixel rectangle (x, y, w, h) of a page at `scale` into packed BGRA rows.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn draw(page: &poppler::Page, scale: f64, x: i32, y: i32, w: i32, h: i32, recolor: Option<Recolor>, rot: u32, px: &mut Vec<u8>) -> Option<()> {
     // ARGB32 painted opaque white: Qt uploads the bytes to a texture without
     // converting them. `px` is reused from page to page.

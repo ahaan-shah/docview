@@ -247,6 +247,9 @@ impl App {
                 self.shown = now;
             }
         }
+        if std::mem::take(&mut self.view.jumped) {
+            out.push(UiEvent { name: "halt".into(), data: "{}".into() });
+        }
         out.append(&mut self.events);
         out
     }

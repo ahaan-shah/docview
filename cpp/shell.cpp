@@ -688,6 +688,9 @@ void Shell::handle(const QString &name, const QVariant &data) {
     } else if (name == QLatin1String("watch-theme")) {
         themeDir = m[QStringLiteral("dir")].toString();
         rewatch();
+    } else if (name == QLatin1String("halt")) {
+        if (view)
+            view->stop();
     } else if (name == QLatin1String("glide")) {
         if (view)
             view->glideBy({m[QStringLiteral("dx")].toDouble(), m[QStringLiteral("dy")].toDouble()});

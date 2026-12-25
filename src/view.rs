@@ -151,6 +151,8 @@ pub struct View {
     drag: Drag,
     flip_accum: f64,
     flip_block: Option<Instant>,
+    /// Went to a place of its own: scrolling still under way must end, or the view drifts off it.
+    pub jumped: bool,
     /// Place to restore once the view has a size.
     pending_place: Option<Place>,
     undo: Vec<Vec<Edit>>,
@@ -211,6 +213,7 @@ impl View {
             drag: Drag::default(),
             flip_accum: 0.0,
             flip_block: None,
+            jumped: false,
             pending_place: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -602,6 +605,7 @@ impl View {
             centered
         };
         self.scroll_to(x, b.y + p.y * self.ppp());
+        self.jumped = true;
     }
 
     pub fn go_to_page(&mut self, page: usize) {

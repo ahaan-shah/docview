@@ -30,7 +30,8 @@ Hyprland, and runs on any Linux desktop.
 - Continuous scrolling or one page at a time, single pages or two-page spreads (with the cover on its own, like a book).
 - Fit width, fit page, or any zoom from 10% to 800%: `Ctrl` + wheel and pinch zoom around the pointer.
 - Night mode recolours pages with your theme's background and text colours, and keeps figures recognisable.
-- Rotate pages, presentation mode (`F5`), focus mode that hides everything but the page, and fullscreen.
+- Focus mode (`Ctrl Shift F`) hides everything but the document, for PDFs and web pages. `Esc` brings the rest back.
+- Rotate pages, presentation mode (`F5`) and fullscreen (`F11`).
 - docview remembers where you were in every document, and its zoom, layout and rotation.
 
 <img src="docs/screenshots/dual-night.png" alt="Two pages side by side in night mode" width="900">
@@ -71,12 +72,17 @@ This needs Qt WebEngine 6.9 or newer; without it, PDFs work as before.
 
 **Every action in one place.** All actions live in a single command
 registry, so the top bar buttons, keyboard shortcuts and the command palette
-(`Ctrl P`) can never drift apart. The palette also opens recent files.
+(`Ctrl P`) can never drift apart. The palette also opens recent files, and a
+short menu (`F10`) has the things you rarely need.
 
 <table>
 <tr>
 <td><img src="docs/screenshots/palette.png" alt="The command palette, filtered to fit commands"></td>
 <td><img src="docs/screenshots/home.png" alt="The start screen with recent documents and their covers"></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/menu.png" alt="The menu, with focus mode selected"></td>
+<td><img src="docs/screenshots/focus.png" alt="Focus mode: only the page"></td>
 </tr>
 </table>
 
@@ -182,7 +188,7 @@ cd docview/packaging && makepkg -si
 | `Ctrl H` · `Delete` · `Ctrl Shift H` | Highlight · remove highlight · go to highlight |
 | `Ctrl Z` · `Ctrl Shift Z` | Undo · redo highlight changes |
 | `Ctrl I` · `Ctrl Shift P` | Document properties · print |
-| `Esc` | Clear the selection, close find, leave presentation |
+| `Esc` | Clear the selection, close find, leave presentation or focus mode |
 | `Ctrl W` / `Ctrl Q` | Close |
 
 On a web page, keys without `Ctrl` or `Alt` go to the page, as in a browser:

@@ -1256,10 +1256,11 @@ impl App {
                 let on = match c.id {
                     "continuous" => self.view.opts().continuous,
                     "cover" => self.view.opts().cover,
+                    "focus" => self.focus_mode,
                     _ => false,
                 };
                 let label = c.label.strip_prefix("Toggle ").unwrap_or(c.label);
-                let mut label = label.to_string();
+                let mut label = label.split(" (").next().unwrap_or(label).to_string();
                 label[..1].make_ascii_uppercase();
                 let key = self.keymap.first_key(c).map(|k| keymap::pretty(&k)).unwrap_or_default();
                 rows.push(json!({"id": c.id, "label": label, "key": key, "icon": c.icon.unwrap_or(""), "on": on, "gap": std::mem::take(&mut gap)}));

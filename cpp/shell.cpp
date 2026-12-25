@@ -937,6 +937,18 @@ void Shell::attach(QQuickWindow *w) {
         emit sent(name, data);
 }
 
+/// Qt says "the scene graph is about to stop" each time the window is hidden (another workspace),
+/// and the web view then frees the image of the page, though the scene still draws it when the
+/// window is back: noise, from whatever has that graphics memory by then. So the web view does not
+/// get to hear it. It still frees the image when the scene graph really goes, or the view does.
+/// Runs on the render thread while the main thread waits.
+static void keepPage(QQuickWindow *win, QQuickItem *item) {
+    if (item->inherits("QtWebEngineCore::RenderWidgetHostViewQtDelegateItem"))
+        QObject::disconnect(win, &QQuickWindow::sceneGraphAboutToStop, item, nullptr);
+    for (QQuickItem *child : item->childItems())
+        keepPage(win, child);
+}
+
 /// DOCVIEW_RUN="cmd;cmd arg;sleep:300;type:text;key:Escape;click:x,y;dclick:x,y;drag:x0,y0,x1,y1;
 /// wheel:x,y,dy;flick:x,y,dy;bench:N": commands and fake input for tests (window coordinates).
 static void script(QQuickWindow *win, QStringList steps) {
@@ -989,6 +1001,19 @@ static void script(QQuickWindow *win, QStringList steps) {
         for (int i = 0; i < 10; i++)
             wheel({n[0], n[1]}, {0, int(n[2])}, {0, int(n[2])}, i ? Qt::ScrollUpdate : Qt::ScrollBegin, 1000 + i * 8);
         wheel({n[0], n[1]}, {}, {}, Qt::ScrollEnd, 1084);
+    } else if (s.startsWith(QLatin1String("resize:"))) {
+        win->resize(int(n[0]), int(n[1]));
+    } else if (s.startsWith(QLatin1String("grab:"))) {
+        // The window as docview draws it, whatever the compositor shows of it.
+        win->grabWindow().save(arg);
+    } else if (s.startsWith(QLatin1String("expose:"))) {
+        // What a workspace change does: expose:0 hides the window from Qt, expose:1 shows it.
+        using Expose = bool (*)(QWindow *, const QRegion &);
+        const auto f = reinterpret_cast<Expose>(QLibrary::resolve(QStringLiteral("Qt6Gui"), 6, "_ZN22QWindowSystemInterface17handleExposeEventINS_19SynchronousDeliveryEEEbP7QWindowRK7QRegion"));
+        if (f)
+            f(win, n[0] ? QRegion(QRect(QPoint(), win->size())) : QRegion());
+        else
+            fprintf(stderr, "expose: not available\n");
     } else if (s.startsWith(QLatin1String("bench:")) && shell->view) {
         shell->view->works = shell->view->worst = 0;
         shell->view->frames = 0;
@@ -1057,6 +1082,8 @@ std::int32_t run_shell(rust::Box<App> app) {
         QQuickGraphicsConfiguration gpu = win->graphicsConfiguration();
         gpu.setDeviceExtensions({"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier"});
         win->setGraphicsConfiguration(gpu);
+        // First in line for this signal, so ahead of the web view's own handler.
+        QObject::connect(win, &QQuickWindow::sceneGraphAboutToStop, win, [win] { keepPage(win, win->contentItem()); }, Qt::DirectConnection);
         win->show();
         s.noPlugins();
         if (debug_on()) {

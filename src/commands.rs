@@ -99,7 +99,7 @@ pub fn get(id: &str) -> Option<&'static Command> {
 /// The top bar's menu, in sections. Entries that do not apply to the open document are left out.
 pub const MENU: &[&[&str]] = &[
     &["open", "open-recent"],
-    &["continuous", "cover", "rotate-right", "presentation"],
+    &["continuous", "cover", "rotate-right", "focus", "presentation"],
     &["highlight-color", "open-external", "print", "properties"],
     &["palette", "shortcuts", "settings"],
 ];

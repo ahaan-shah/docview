@@ -34,12 +34,15 @@ do not create outputs, nested compositors or extra X servers (it disrupts their 
   "9 silent", render_unfocused = true })` and captures the window with `grim -T <stableId>`.
   Without `render_unfocused` a hidden window gets no frame callbacks. With it, it is drawn at
   15 fps: smoothness at 120 Hz cannot be judged there, only CPU cost.
-- `DOCVIEW_RUN="cmd;sleep:300;type:text;key:Ctrl+F;click:x,y;dclick:x,y;drag:x0,y0,x1,y1;move:x,y;wheel:x,y,dy;flick:x,y,dy;bench:N"`
+- `DOCVIEW_RUN="cmd;sleep:300;type:text;key:Ctrl+F;click:x,y;dclick:x,y;drag:x0,y0,x1,y1;move:x,y;wheel:x,y,dy;flick:x,y,dy;bench:N;resize:W,H;expose:0;expose:1;grab:out.png"`
   runs command ids (with arguments) and fake input, delivered as Qt events (`script` in
   cpp/shell.cpp). The window is **not focused** then: real keys go through
   `hyprctl dispatch 'hl.dsp.send_shortcut({ mods = "", key = "Next", window = "address:0x..." })'`.
   Measure memory that way too: focus makes Qt read the clipboard, which loads more code.
   Now and then those keys do not arrive; check that the page moved.
+- `expose:0` / `expose:1` hide and show the window as a workspace change does. `grab:` saves what
+  docview draws: use it when `grim` shows a stale picture (Hyprland can stop taking frames from a
+  hidden window while docview goes on drawing).
 - `DOCVIEW_DEBUG=1` logs commands, keys and timing. `DOCVIEW_SIZE=WxH` sets the window size.
   `KEEP=1`, `DOCVIEW_ENV="A=1"` and `DOCVIEW_TEST_HOME=dir` are for shot.sh.
 - shot.sh points the XDG directories at a temp dir; never let tests write the user's real
@@ -95,6 +98,12 @@ changed keys into the QML map `ui`, `theme` into `pal`, `tips` into `tips`; othe
 - WebEngine is loaded with QLibrary on the first HTML open; Web.qml is in a Loader and is destroyed
   when a PDF opens. `WebEngineProfilePrototype` needs Qt 6.9 and its `instance()` is null until
   the component completes.
+- **Qt fires `sceneGraphAboutToStop` on every workspace change**, and the web view then frees the
+  page's image while the scene still draws it (garbled page). `keepPage` in shell.cpp disconnects
+  it. To check: open a page, `expose:0;expose:1` under `VK_LAYER_KHRONOS_validation`; there must
+  be no `VUID-vkCmdDraw*` error.
+- When the mouse goes from one row to the next, the new row is entered before the old one is left:
+  a shared "hovered row" may only be cleared by the row that still owns it.
 - Programs docview starts must go through `launch` / `launch_uri` / `spawn_self` in main.rs, which
   remove docview's env overrides.
 - **Highlights are drawn by the render worker**, not poppler (its appearance has rounded ends):

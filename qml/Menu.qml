@@ -58,7 +58,13 @@ Panel {
                         MouseArea {
                             anchors.fill: parent
                             hoverEnabled: true
-                            onContainsMouseChanged: menu.at = containsMouse ? row.index : -1
+                            // The next row is entered before this one is left.
+                            onContainsMouseChanged: {
+                                if (containsMouse)
+                                    menu.at = row.index;
+                                else if (menu.at === row.index)
+                                    menu.at = -1;
+                            }
                             onClicked: menu.pick(row.modelData.id)
                         }
                     }

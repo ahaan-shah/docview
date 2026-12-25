@@ -117,7 +117,7 @@ impl Palette {
             ("pop", pop),
             ("well", mix(card, self.fg, 0.08)),
             ("hover", mix(card, self.fg, 0.07)),
-            ("popHover", mix(pop, self.fg, 0.08)),
+            ("popHover", mix(pop, self.fg, 0.13)),
             ("button", mix(pop, self.fg, 0.12)),
             ("chosen", mix(card, self.fg, 0.24)),
             ("current", mix(card, self.accent, 0.2)),
